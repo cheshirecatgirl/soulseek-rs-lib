@@ -112,6 +112,7 @@ fn big_listing() -> Vec<u8> {
         })
         .collect();
     let dir = crate::message::peer::SharedDirectory {
+        locked: false,
         name: "album".to_string(),
         files,
     };

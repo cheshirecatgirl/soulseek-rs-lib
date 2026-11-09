@@ -1,9 +1,7 @@
 use crate::actor::{Actor, ActorHandle, ConnectionState};
 use crate::client::{CancelHandle, ClientOperation};
 use crate::dispatcher::MessageDispatcher;
-use crate::message::server::AdminMessageHandler;
 use crate::message::server::CantConnectToPeerHandler;
-use crate::message::server::ChangePasswordHandler;
 use crate::message::server::CheckPrivilegesHandler;
 use crate::message::server::ConnectToPeerHandler;
 use crate::message::server::EmbeddedMessageHandler;
@@ -27,6 +25,7 @@ use crate::message::server::UserJoinedRoomHandler;
 use crate::message::server::UserLeftRoomHandler;
 use crate::message::server::WatchUserHandler;
 use crate::message::server::WishListIntervalHandler;
+use crate::message::server::{AdminMessageHandler, ChangePasswordHandler};
 use crate::message::server::{
     CantCreateRoomHandler, OwnRoomStandingHandler, RoomMembersHandler,
     RoomOperatorsHandler, RoomRosterChangeHandler,
@@ -446,6 +445,7 @@ impl ServerActor {
         handlers.register_handler(ReloggedHandler);
         handlers.register_handler(ChangePasswordHandler);
         handlers.register_handler(AdminMessageHandler);
+        handlers.register_handler(ChangePasswordHandler);
         handlers.register_handler(PossibleParentsHandler);
         handlers.register_handler(ResetDistributedHandler);
         handlers.register_handler(EmbeddedMessageHandler);

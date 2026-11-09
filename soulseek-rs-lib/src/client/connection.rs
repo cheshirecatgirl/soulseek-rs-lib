@@ -1,7 +1,7 @@
 use super::{
     Arc, AtomicBool, Client, ClientContext, ClientOperation, ConnectionType,
     DownloadPeer, Listen, MutexExt, Peer, PeerRegistry, Receiver, Result,
-    RwLock, RwLockExt, Sender, ServerActor, ServerMessage, Shares, SoulseekRs,
+    RwLock, RwLockExt, Sender, ServerActor, ServerMessage, SoulseekRs,
     TcpStream, error, info, mpsc, thread, trace, warn,
 };
 use std::sync::atomic::Ordering;
@@ -64,33 +64,30 @@ impl Client {
         );
         ctx.peer_registry = Some(peer_registry);
         ctx.operations = Some(sender.clone());
+        // A shutdown announced before an earlier disconnect is over.
+        ctx.shutting_down = false;
 
         let listen_sender = sender.clone();
 
         // Scan the shared directories once into the read-only index, and
         // report the real folder/file counts to the server on login.
-        let roots: Vec<std::path::PathBuf> = self
-            .shared_directories
-            .iter()
-            .filter(|dir| !dir.trim().is_empty())
-            .map(std::path::PathBuf::from)
-            .collect();
-        let shares = if roots.is_empty() {
-            Arc::new(Shares::empty())
-        } else {
-            let scanned = Shares::scan_many(&roots);
+        let shares = super::scan_shares(
+            &self.shared_directories,
+            &self.friends_only_directories,
+        );
+        if shares.file_count() > 0 {
             info!(
-                "Sharing {} files in {} folders from {} directories",
-                scanned.file_count(),
-                scanned.folder_count(),
-                roots.len()
+                "Sharing {} files in {} folders",
+                shares.file_count(),
+                shares.folder_count(),
             );
-            Arc::new(scanned)
-        };
-        let shared_folder_count = shares.folder_count();
-        let shared_file_count = shares.file_count();
-        ctx.shares = shares;
+        }
+        // The server is told what anyone may have, not what friends may.
+        let (shared_folder_count, shared_file_count) = shares.open_counts();
+        ctx.shares = Arc::new(shares);
         ctx.shared_directories.clone_from(&self.shared_directories);
+        ctx.friends_only_directories
+            .clone_from(&self.friends_only_directories);
 
         if self.cancel.is_cancelled() {
             return Err(SoulseekRs::NotConnected);

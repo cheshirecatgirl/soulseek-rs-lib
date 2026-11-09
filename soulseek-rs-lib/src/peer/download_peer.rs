@@ -158,10 +158,22 @@ impl PartFile {
                 .map_err(DownloadError::FileWriteError)?;
         }
 
-        // A partial at or past the full size is not a resume point: nothing
-        // is left to ask the peer for.
+        // A preview stops at its cap.
+        let expected = download
+            .preview_bytes
+            .map_or(download.size, |cap| cap.min(download.size));
+
+        // A `.part` at or beyond the advertised size is restarted. We do not
+        // persist its username, full remote path, or prior expected size, so
+        // equality alone cannot prove that its bytes belong to this transfer.
+        // A preview is small enough to always start over.
         let on_disk = fs::metadata(&path).map_or(0, |m| m.len());
-        let written = if on_disk < download.size { on_disk } else { 0 };
+        let written = if download.preview_bytes.is_some() || on_disk >= expected
+        {
+            0
+        } else {
+            on_disk
+        };
 
         let file = if written > 0 {
             OpenOptions::new().append(true).open(&path)
@@ -175,7 +187,7 @@ impl PartFile {
             path,
             final_path,
             written,
-            expected: download.size,
+            expected,
         })
     }
 

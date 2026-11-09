@@ -182,6 +182,19 @@ impl Client {
         self.send_to_peer_or_queue(username, request)
     }
 
+    /// Remove and return what a peer said about itself, if it has answered.
+    /// Unlike [`Client::peer_info`], each answer is handed over once.
+    #[must_use]
+    pub fn take_peer_info(
+        &self,
+        username: &str,
+    ) -> Option<crate::message::peer::PeerInfo> {
+        self.context
+            .write_safe()
+            .ok()
+            .and_then(|mut ctx| ctx.take_peer_info(username))
+    }
+
     /// What `username` last said about itself.
     #[must_use]
     pub fn peer_info(

@@ -10,6 +10,7 @@ use super::{
     MessageFactory, PeerMessage, RwLock, RwLockExt, ServerMessage, debug,
     error, info, next_download_token, thread, trace,
 };
+use crate::client::upload_rules::Verdict;
 
 impl Client {
     pub(super) fn on_transfers(
@@ -180,45 +181,37 @@ impl Client {
                 filename,
                 transfer_token,
             } => {
-                let shared = match client_context.write_safe() {
-                    Ok(mut ctx) => ctx
-                        .shares
-                        .get(&filename)
-                        .map(|file| (file.real_path.clone(), file.size))
-                        .map(|(real_path, size)| {
-                            ctx.enqueue_upload(
-                                &requester_key,
-                                &filename,
-                                real_path,
-                                size,
-                            )
-                        })
-                        .is_some(),
-                    Err(e) => {
-                        error!("[client] QueueUpload write: {}", e);
-                        return;
-                    }
-                };
-                let refusal = (!shared).then_some("File not shared.");
-                let answer = match transfer_token {
-                    Some(token) => {
+                let verdict = Self::take_queue_request(
+                    client_context,
+                    &requester_key,
+                    &filename,
+                );
+                let answer = match (transfer_token, &verdict) {
+                    (_, Answer::Silent) | (None, Answer::Queued { .. }) => None,
+                    (Some(token), Answer::Queued { .. }) => {
                         Some(MessageFactory::build_transfer_denial_message(
-                            token,
-                            refusal.unwrap_or("Queued"),
+                            token, "Queued",
                         ))
                     }
-                    None => refusal.map(|reason| {
-                        MessageFactory::build_upload_denied_message(
+                    (Some(token), Answer::Refuse(reason)) => {
+                        Some(MessageFactory::build_transfer_denial_message(
+                            token, reason,
+                        ))
+                    }
+                    (None, Answer::Refuse(reason)) => {
+                        Some(MessageFactory::build_upload_denied_message(
                             &filename, reason,
-                        )
-                    }),
+                        ))
+                    }
                 };
                 if let Some(answer) = answer {
                     Self::reply_to_peer(client_context, &requester_key, |_| {
                         answer
                     });
                 }
-                if shared {
+                // Only after the answer: "Queued" arriving behind the offer
+                // would read as the file being refused after all.
+                if matches!(verdict, Answer::Queued { new: true }) {
                     // The peer served next may not be this one.
                     Self::pump_upload_queue(client_context);
                 }
@@ -227,4 +220,69 @@ impl Client {
             _ => {}
         }
     }
+
+    /// Queue `filename` for `requester` if the rules allow it, and say what
+    /// they should hear back.
+    fn take_queue_request(
+        client_context: &Arc<RwLock<ClientContext>>,
+        requester: &str,
+        filename: &str,
+    ) -> Answer {
+        let mut ctx = match client_context.write_safe() {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                error!("[client] QueueUpload write: {}", e);
+                return Answer::Silent;
+            }
+        };
+        match ctx.judge_queue_request(requester, filename) {
+            Verdict::Queue { real_path, size } => {
+                ctx.enqueue_upload(requester, filename, real_path, size);
+                Answer::Queued { new: true }
+            }
+            // Asking again while waiting must not cost them their place.
+            Verdict::AlreadyWaiting => Answer::Queued { new: false },
+            Verdict::Ignore => Answer::Silent,
+            Verdict::Deny(reason) => {
+                debug!("[client] refusing {filename} to {requester}: {reason}");
+                Answer::Refuse(reason)
+            }
+        }
+    }
+
+    /// Tell `requester` we will not send `filename`, and why.
+    pub(in crate::client) fn deny_upload(
+        client_context: &Arc<RwLock<ClientContext>>,
+        requester: &str,
+        filename: &str,
+        reason: &str,
+    ) {
+        Self::answer_transfer(
+            client_context,
+            requester,
+            MessageFactory::build_upload_denied_message(filename, reason),
+        );
+    }
+
+    fn answer_transfer(
+        client_context: &Arc<RwLock<ClientContext>>,
+        username: &str,
+        message: crate::message::Message,
+    ) {
+        let registry = match client_context.read_safe() {
+            Ok(ctx) => ctx.peer_registry.clone(),
+            Err(_) => return,
+        };
+        if let Some(registry) = registry {
+            let _ = registry
+                .send_to_peer(username, PeerMessage::SendMessage(message));
+        }
+    }
+}
+
+/// What a peer hears back after asking to queue a shared file.
+enum Answer {
+    Silent,
+    Queued { new: bool },
+    Refuse(&'static str),
 }

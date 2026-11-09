@@ -34,3 +34,43 @@ impl MessageHandler<ServerMessage> for LoginHandler {
         let _ = sender.send(ServerMessage::LoginStatus(true));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::framed;
+
+    #[test]
+    fn a_refusal_carries_its_reason() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut message = framed(|m| {
+            m.write_int8(0).write_string("INVALIDPASS");
+        });
+        LoginHandler.handle(&mut message, tx);
+        match rx.try_recv() {
+            Ok(ServerMessage::LoginRejected { reason, detail }) => {
+                assert_eq!(reason, "INVALIDPASS");
+                assert_eq!(detail, None);
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bad_name_says_what_is_wrong_with_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut message = framed(|m| {
+            m.write_int8(0)
+                .write_string("INVALIDUSERNAME")
+                .write_string("Nick too long.");
+        });
+        LoginHandler.handle(&mut message, tx);
+        match rx.try_recv() {
+            Ok(ServerMessage::LoginRejected { reason, detail }) => {
+                assert_eq!(reason, "INVALIDUSERNAME");
+                assert_eq!(detail.as_deref(), Some("Nick too long."));
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+}

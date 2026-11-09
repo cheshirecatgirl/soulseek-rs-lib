@@ -29,6 +29,7 @@ fn download_into(dir: &std::path::Path, size: u64) -> Download {
         sender: mpsc::channel().0,
         queue_position: None,
         metadata: DownloadMetadata::default(),
+        preview_bytes: None,
     }
 }
 
@@ -521,4 +522,44 @@ fn test_extract_filename_from_path() {
         "michel test file.mp3"
     );
     assert_eq!(extract_filename_from_path("file.mp3"), "file.mp3");
+}
+
+#[test]
+fn a_preview_stops_at_its_cap_and_counts_as_complete() {
+    let dir = scratch_dir("preview");
+    let mut download = download_into(&dir, 1_000_000);
+    download.preview_bytes = Some(16);
+
+    let mut part = PartFile::open(&download).unwrap();
+    part.write(&[7u8; 64]).unwrap();
+
+    assert!(part.is_complete(), "the cap is the whole of a preview");
+    let path = part.finish().unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        16,
+        "no more than the cap is written"
+    );
+}
+
+#[test]
+fn a_preview_starts_over_whatever_is_on_disk() {
+    let dir = scratch_dir("preview-resume");
+    let mut download = download_into(&dir, 1_000_000);
+    download.preview_bytes = Some(32);
+
+    std::fs::write(super::part_path_of(&download).unwrap(), [1u8; 16]).unwrap();
+    let again = PartFile::open(&download).unwrap();
+    assert_eq!(again.written, 0);
+}
+
+#[test]
+fn a_cap_larger_than_the_file_is_just_the_file() {
+    let dir = scratch_dir("preview-big");
+    let mut download = download_into(&dir, 10);
+    download.preview_bytes = Some(9_000);
+
+    let mut part = PartFile::open(&download).unwrap();
+    part.write(&[3u8; 10]).unwrap();
+    assert!(part.is_complete());
 }
