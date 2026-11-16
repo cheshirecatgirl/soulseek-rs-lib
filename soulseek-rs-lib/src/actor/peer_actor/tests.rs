@@ -144,6 +144,12 @@ fn a_retired_actor_delivers_what_is_on_the_wire_then_stops_itself() {
     actor.tick();
     actor.tick();
 
+    // The client hears first that the peer spoke here, so that what it
+    // sends next can come back this way.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ClientOperation::PeerSpoke(7, name)) if name == "bob"
+    ));
     match rx.try_recv() {
         Ok(ClientOperation::BrowseResult { username, .. }) => {
             assert_eq!(username, "bob");
@@ -185,6 +191,10 @@ fn a_reply_sent_right_before_the_peer_hangs_up_is_still_delivered() {
     actor.tick();
     actor.tick();
 
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ClientOperation::PeerSpoke(7, name)) if name == "bob"
+    ));
     match rx.try_recv() {
         Ok(ClientOperation::BrowseResult { username, .. }) => {
             assert_eq!(username, "bob");

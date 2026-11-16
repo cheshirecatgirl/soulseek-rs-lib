@@ -315,10 +315,14 @@ impl ClientContext {
     /// Keep an offer that found no connection to its downloader, to send
     /// once one comes up.
     pub fn hold_offer(&mut self, offer: UploadOffer) {
-        self.held_offers
+        let held = self
+            .held_offers
             .entry(offer.requester_key.clone())
-            .or_default()
-            .push(offer);
+            .or_default();
+        // Held once however often it finds nobody to go to.
+        if held.iter().all(|other| other.token != offer.token) {
+            held.push(offer);
+        }
     }
 
     /// The offers held for `username` that are still waiting: one that

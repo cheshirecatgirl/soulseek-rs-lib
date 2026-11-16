@@ -314,6 +314,9 @@ pub enum ClientOperation {
     ConnectToPeer(Peer),
     SearchResult(SearchResult),
     PeerDisconnected(u64, String, Option<SoulseekRs>),
+    /// The peer sent something on connection `id`, one that a newer
+    /// connection to them had taken over from.
+    PeerSpoke(u64, String),
     DownloadFromPeer(u32, Peer, bool),
     UpdateDownloadTokens(Transfer, String),
     GetPeerAddressResponse {
@@ -573,6 +576,8 @@ pub struct ClientContext {
     /// What peers said about themselves (peer code 16), keyed by peer.
     peer_infos: HashMap<String, crate::message::peer::PeerInfo>,
     pending_browses: HashMap<String, Instant>,
+    /// The peers gone back to after a connection to them closed.
+    returns: HashMap<String, returns::Return>,
     /// Latest snapshot of the public chat-room list (from `RoomList`, code 64).
     room_list: Vec<RoomInfo>,
     /// Chat-room events awaiting consumption by the client/UI.
@@ -946,6 +951,7 @@ mod context;
 mod distributed;
 mod downloads;
 mod operations;
+mod returns;
 mod rooms;
 mod search;
 mod social;

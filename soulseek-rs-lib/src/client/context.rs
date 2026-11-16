@@ -59,6 +59,7 @@ impl ClientContext {
             folder_contents: HashMap::new(),
             peer_infos: HashMap::new(),
             pending_browses: HashMap::new(),
+            returns: HashMap::new(),
             room_list: Vec::new(),
             room_events: Vec::new(),
             room_members: HashMap::new(),

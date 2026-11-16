@@ -3,6 +3,7 @@
 //! This file is the harness the topic modules below share.
 
 mod peers;
+mod returns;
 mod rooms;
 mod search;
 mod transfers;

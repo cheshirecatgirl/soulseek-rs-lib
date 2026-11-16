@@ -256,6 +256,14 @@ impl Client {
                 DownloadStatus::Failed(reason),
             );
         }
+        // Gone back to after a close and not there: what they were
+        // waiting for from us goes too, or each file would hold a slot
+        // until its offer went unanswered.
+        let gone = context.end_return(username);
+        drop(context);
+        if gone {
+            Self::release_upload_slots(client_context, username);
+        }
     }
 }
 

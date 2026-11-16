@@ -41,15 +41,20 @@ impl Client {
                         let _ = handle.stop();
                     }
                 }
-                // Only an error is evidence the peer is gone. A clean
-                // close — our idle reaper, or a remote client tidying
-                // an idle socket while it waits in our queue — must
-                // not throw away everything that peer has queued: the
-                // connection comes back, the queue cannot. A departed
-                // peer wedging uploads shut is still covered: its
-                // erroring transfer fails within the socket deadlines
-                // and the error branch here frees its slots.
-                if let Some(error) = error {
+                // A close is not evidence the peer is gone, with an
+                // error or without: peers race two connections and close
+                // the loser, and ours may be the one that wrote last. So
+                // the peer is gone back to for whatever it had not
+                // acknowledged, and what it queued is kept: the
+                // connection comes back, the queue cannot. Only when
+                // nothing remains and it has been gone back to enough is
+                // an error taken at its word, which is what frees the
+                // slots of a peer that has left.
+                let there =
+                    Self::go_back(client_context, &username, error.is_some());
+                if let Some(error) = error
+                    && !there
+                {
                     warn!(
                         "[client] Peer {} disconnected with error: {:?}",
                         username, error
@@ -61,6 +66,13 @@ impl Client {
                         None,
                     );
                     Self::release_upload_slots(client_context, &username);
+                }
+            }
+            ClientOperation::PeerSpoke(id, username) => {
+                if let Ok(context) = client_context.read_safe()
+                    && let Some(registry) = context.peer_registry.as_ref()
+                {
+                    registry.reinstate(&username, id);
                 }
             }
             ClientOperation::PeerConnectFailed(
