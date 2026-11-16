@@ -4,6 +4,7 @@
 
 mod long_running;
 mod peers;
+mod returns;
 mod rooms;
 mod search;
 mod transfers;

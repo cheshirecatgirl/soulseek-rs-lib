@@ -19,9 +19,17 @@ static NEXT_PEER_ID: AtomicU64 = AtomicU64::new(1);
 /// Registered peers keyed by username, each stored with the unique id of the
 /// actor currently occupying the slot.
 type PeerMap = HashMap<String, (u64, ActorHandle<PeerMessage>)>;
+type RetiredMap = HashMap<String, Vec<(u64, ActorHandle<PeerMessage>)>>;
 
 pub struct PeerRegistry {
     peers: Arc<Mutex<PeerMap>>,
+    /// The connections each peer's current one took over from, oldest
+    /// first, for as long as each winds down. A peer that opens several at
+    /// once keeps the ones it likes and closes the rest, and which is
+    /// theirs to choose: when the current one goes, or they speak on an
+    /// older, an older is the connection to them again. Locked only while
+    /// `peers` is held.
+    retired: Arc<Mutex<RetiredMap>>,
     actor_system: Arc<ActorSystem>,
     client_channel: Sender<ClientOperation>,
     own_username: String,
@@ -52,6 +60,7 @@ impl PeerRegistry {
     ) -> Self {
         Self {
             peers: Arc::new(Mutex::new(HashMap::new())),
+            retired: Arc::new(Mutex::new(HashMap::new())),
             actor_system,
             client_channel,
             own_username,
@@ -130,7 +139,7 @@ impl PeerRegistry {
         // stop it: a reply to a request we sent on it may still be on the
         // wire. It stops itself once that grace is over, and the eviction its
         // shutdown triggers is keyed on its id, so it cannot evict this one.
-        if let Some((_, old_handle)) =
+        if let Some((old_id, old_handle)) =
             peers.insert(username.clone(), (id, handle.clone()))
         {
             let _ = old_handle.send(PeerMessage::Retire);
@@ -138,6 +147,12 @@ impl PeerRegistry {
                 "[peer_registry] Replaced existing peer actor for {}",
                 username
             );
+            if let Ok(mut retired) = self.retired.lock_safe() {
+                retired
+                    .entry(username)
+                    .or_default()
+                    .push((old_id, old_handle));
+            }
         }
 
         Ok(handle)
@@ -191,25 +206,99 @@ impl PeerRegistry {
                 return None;
             }
         };
+        let Ok(mut retired) = self.retired.lock_safe() else {
+            return None;
+        };
         if peers.get(username).is_some_and(|(stored, _)| *stored == id) {
             let removed = peers.remove(username).map(|(_, handle)| handle);
             debug!(
                 "[peer_registry] Removed peer actor {} for {}",
                 id, username
             );
+            // A connection this one took over from may be the one the
+            // peer kept. The newest still up stands in again, rather than
+            // leave nobody to send to while the peer is right there; if
+            // they speak on another, that one takes its place.
+            while let Some((old_id, old_handle)) =
+                retired.get_mut(username).and_then(Vec::pop)
+            {
+                if old_handle.send(PeerMessage::Reinstate).is_ok() {
+                    debug!(
+                        "[peer_registry] Peer actor {} for {} stands in again",
+                        old_id, username
+                    );
+                    peers.insert(username.to_string(), (old_id, old_handle));
+                    break;
+                }
+            }
+            if retired.get(username).is_some_and(Vec::is_empty) {
+                retired.remove(username);
+            }
             return removed;
         }
+        if let Some(older) = retired.get_mut(username) {
+            older.retain(|(stored, _)| *stored != id);
+            if older.is_empty() {
+                retired.remove(username);
+            }
+        }
         None
+    }
+
+    /// The peer spoke on connection `id`, one that a newer connection had
+    /// taken over from: it is one they kept, so it is the connection to
+    /// them, and the one that was waits in its turn.
+    pub fn reinstate(&self, username: &str, id: u64) {
+        let Ok(mut peers) = self.peers.lock_safe() else {
+            return;
+        };
+        let Ok(mut retired) = self.retired.lock_safe() else {
+            return;
+        };
+        let Some(older) = retired.get_mut(username) else {
+            return;
+        };
+        let Some(place) = older.iter().position(|(stored, _)| *stored == id)
+        else {
+            return;
+        };
+        let (id, handle) = older.remove(place);
+        if handle.send(PeerMessage::Reinstate).is_ok() {
+            debug!(
+                "[peer_registry] {} spoke on peer actor {}: current again",
+                username, id
+            );
+            if let Some((newer_id, newer)) =
+                peers.insert(username.to_string(), (id, handle))
+            {
+                let _ = newer.send(PeerMessage::Retire);
+                older.push((newer_id, newer));
+            }
+        }
+        if older.is_empty() {
+            retired.remove(username);
+        }
     }
 
     /// Stop every peer actor and empty the registry, closing the connections
     /// they hold. Used when the client shuts down.
     pub fn stop_all(&self) {
         let handles = match self.peers.lock_safe() {
-            Ok(mut peers) => peers
-                .drain()
-                .map(|(_, (_, handle))| handle)
-                .collect::<Vec<_>>(),
+            Ok(mut peers) => {
+                let mut handles = peers
+                    .drain()
+                    .map(|(_, (_, handle))| handle)
+                    .collect::<Vec<_>>();
+                if let Ok(mut retired) = self.retired.lock_safe() {
+                    handles.extend(
+                        retired
+                            .drain()
+                            .flat_map(|(_, older)| older)
+                            .map(|(_, handle)| handle),
+                    );
+                }
+                handles
+            }
             Err(e) => {
                 error!("[peer_registry] stop_all: {}", e);
                 return;
@@ -256,6 +345,7 @@ impl Clone for PeerRegistry {
     fn clone(&self) -> Self {
         Self {
             peers: self.peers.clone(),
+            retired: self.retired.clone(),
             actor_system: self.actor_system.clone(),
             client_channel: self.client_channel.clone(),
             own_username: self.own_username.clone(),
@@ -457,5 +547,136 @@ mod tests {
             !registry.contains("ghost"),
             "a refused dial must not leave a registry entry"
         );
+    }
+
+    /// The id of the connection registered for `name`.
+    fn current(registry: &PeerRegistry, name: &str) -> u64 {
+        registry.peers.lock().unwrap()[name].0
+    }
+
+    /// Read peer messages from `far_end` until one with `code` arrives.
+    fn expect_code(far_end: &mut TcpStream, code: u32) {
+        use std::io::Read;
+        far_end
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        loop {
+            let mut word = [0u8; 4];
+            far_end.read_exact(&mut word).expect("a message in time");
+            let mut body = vec![0u8; u32::from_le_bytes(word) as usize];
+            far_end.read_exact(&mut body).unwrap();
+            if body.len() >= 4 && body[..4] == code.to_le_bytes() {
+                return;
+            }
+        }
+    }
+
+    // A peer that opened two connections keeps one and closes the other,
+    // and it is theirs to choose which. With the newer gone, the older is
+    // where they are: nobody to send to would be wrong while it is up.
+    #[test]
+    fn the_connection_taken_over_from_stands_in_when_the_newer_closes() {
+        let (registry, _rx) = capped_registry(8);
+        let (first, stream, mut first_far) = loopback_peer("amy");
+        registry.register_peer(first, Some(stream), None).unwrap();
+        let first_id = current(&registry, "amy");
+        let (second, stream, _second_far) = loopback_peer("amy");
+        registry.register_peer(second, Some(stream), None).unwrap();
+        let second_id = current(&registry, "amy");
+
+        assert!(registry.remove_peer_if("amy", second_id).is_some());
+        assert_eq!(current(&registry, "amy"), first_id);
+        registry
+            .queue_upload("amy", "song.flac".to_string())
+            .unwrap();
+        expect_code(&mut first_far, 43);
+
+        // And when that one goes too, nobody is left.
+        assert!(registry.remove_peer_if("amy", first_id).is_some());
+        assert!(!registry.contains("amy"));
+    }
+
+    // Two requests made in the same instant open a connection each, and
+    // the server's brokering adds one of ours for each: four, three of
+    // them taken over from within a few milliseconds. The peer goes on
+    // speaking on the first. Remembering only the last taken over from
+    // left its questions answered into nothing.
+    #[test]
+    fn every_connection_taken_over_from_is_remembered() {
+        let (registry, _rx) = capped_registry(8);
+        let mut far = Vec::new();
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let (peer, stream, far_end) = loopback_peer("amy");
+            registry.register_peer(peer, Some(stream), None).unwrap();
+            ids.push(current(&registry, "amy"));
+            far.push(far_end);
+        }
+
+        // The third closes while waiting, then the fourth, the current one.
+        assert!(registry.remove_peer_if("amy", ids[2]).is_none());
+        assert!(registry.remove_peer_if("amy", ids[3]).is_some());
+        assert_eq!(current(&registry, "amy"), ids[1], "the newest still up");
+
+        // They speak on the first.
+        registry.reinstate("amy", ids[0]);
+        assert_eq!(current(&registry, "amy"), ids[0]);
+        registry
+            .queue_upload("amy", "song.flac".to_string())
+            .unwrap();
+        expect_code(&mut far[0], 43);
+
+        // The second waits again, and is there when the first goes.
+        assert!(registry.remove_peer_if("amy", ids[0]).is_some());
+        assert_eq!(current(&registry, "amy"), ids[1]);
+        assert!(registry.remove_peer_if("amy", ids[1]).is_some());
+        assert!(!registry.contains("amy"));
+        assert!(registry.retired.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_older_connection_closing_first_changes_nothing() {
+        let (registry, _rx) = capped_registry(8);
+        let (first, stream, _first_far) = loopback_peer("amy");
+        registry.register_peer(first, Some(stream), None).unwrap();
+        let first_id = current(&registry, "amy");
+        let (second, stream, _second_far) = loopback_peer("amy");
+        registry.register_peer(second, Some(stream), None).unwrap();
+        let second_id = current(&registry, "amy");
+
+        assert!(registry.remove_peer_if("amy", first_id).is_none());
+        assert_eq!(current(&registry, "amy"), second_id);
+        // It is forgotten, so it cannot stand in for the newer later.
+        assert!(registry.remove_peer_if("amy", second_id).is_some());
+        assert!(!registry.contains("amy"));
+    }
+
+    // The connection itself says when the peer has spoken on it after
+    // being taken over from (`a_retired_actor_delivers_what_is_on_the_wire`
+    // holds that it says so first); this is what the registry then does.
+    #[test]
+    fn a_peer_speaking_on_the_older_connection_makes_it_current() {
+        let (registry, _rx) = capped_registry(8);
+        let (first, stream, mut first_far) = loopback_peer("amy");
+        registry.register_peer(first, Some(stream), None).unwrap();
+        let first_id = current(&registry, "amy");
+        let (second, stream, _second_far) = loopback_peer("amy");
+        registry.register_peer(second, Some(stream), None).unwrap();
+        let second_id = current(&registry, "amy");
+
+        registry.reinstate("amy", first_id);
+        assert_eq!(current(&registry, "amy"), first_id);
+        registry
+            .queue_upload("amy", "song.flac".to_string())
+            .unwrap();
+        expect_code(&mut first_far, 43);
+
+        // The newer waits in its turn, and stands in if the older goes.
+        assert!(registry.remove_peer_if("amy", first_id).is_some());
+        assert_eq!(current(&registry, "amy"), second_id);
+
+        // Speaking on a connection nobody remembers changes nothing.
+        registry.reinstate("amy", first_id);
+        assert_eq!(current(&registry, "amy"), second_id);
     }
 }

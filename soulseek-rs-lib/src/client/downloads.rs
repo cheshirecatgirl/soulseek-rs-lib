@@ -243,12 +243,19 @@ impl Client {
         };
         // One failed attempt to reach an uploader is no evidence it has
         // dropped the request, and the next poll looks it up again.
-        if context.poll_lookups.contains(username) {
-            return;
+        if !context.poll_lookups.contains(username) {
+            context
+                .downloads
+                .fail_queued(username, "The user went offline");
         }
-        context
-            .downloads
-            .fail_queued(username, "The user went offline");
+        // Gone back to after a close and not there: what they were
+        // waiting for from us goes too, or each file would hold a slot
+        // until its offer went unanswered.
+        let gone = context.end_return(username);
+        drop(context);
+        if gone {
+            Self::release_upload_slots(client_context, username);
+        }
     }
 }
 

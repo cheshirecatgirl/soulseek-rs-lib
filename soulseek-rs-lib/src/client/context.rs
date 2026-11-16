@@ -66,6 +66,7 @@ impl ClientContext {
             pending_peer_infos: HashMap::new(),
             user_info_requests: VecDeque::new(),
             pending_browses: HashMap::new(),
+            returns: HashMap::new(),
             room_list: Vec::new(),
             room_events: Vec::new(),
             room_members: HashMap::new(),

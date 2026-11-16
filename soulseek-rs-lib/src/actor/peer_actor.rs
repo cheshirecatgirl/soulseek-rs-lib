@@ -80,6 +80,9 @@ pub enum PeerMessage {
     /// A newer connection to this peer took over. Deliver what is already
     /// on the wire, then close.
     Retire,
+    /// This is the connection to the peer again: the newer one closed, or
+    /// the peer spoke on this one. Stay open.
+    Reinstate,
 }
 
 pub struct PeerActor {
@@ -257,7 +260,9 @@ impl PeerActor {
     fn handle_message(&mut self, msg: PeerMessage) {
         if matches!(self.connection_state, ConnectionState::Connecting { .. }) {
             match &msg {
-                PeerMessage::SetUsername(_) | PeerMessage::ProcessRead => {}
+                PeerMessage::SetUsername(_)
+                | PeerMessage::ProcessRead
+                | PeerMessage::Reinstate => {}
                 // Nothing has gone out on a dial still in progress, so there
                 // is nothing to wait for.
                 PeerMessage::Retire => {
@@ -278,6 +283,9 @@ impl PeerActor {
             }
             PeerMessage::Retire => {
                 self.retire_deadline = Some(Instant::now() + RETIRE_GRACE);
+            }
+            PeerMessage::Reinstate => {
+                self.retire_deadline = None;
             }
             PeerMessage::FileSearchResult(file_search) => {
                 self.handle_file_search_result(file_search);
@@ -631,6 +639,7 @@ impl PeerActor {
             match self.reader.extract_message() {
                 Ok(Some(mut message)) => {
                     extracted_count += 1;
+                    self.say_spoke_retired(&username);
                     trace!(
                         "[peer:{}] ← Message #{}: {:?}",
                         username,
@@ -663,6 +672,20 @@ impl PeerActor {
         }
 
         self.process_dispatcher_messages();
+    }
+
+    /// A peer that speaks on a connection another took over from has kept
+    /// this one, whatever became of the other. Said ahead of what the
+    /// message itself asks for, so the answer goes back this way; said
+    /// again for each message until the registry answers, which costs it
+    /// a look and changes nothing.
+    fn say_spoke_retired(&self, username: &str) {
+        if self.retire_deadline.is_some() {
+            let _ = self.client_channel.send(ClientOperation::PeerSpoke(
+                self.id,
+                username.to_string(),
+            ));
+        }
     }
 
     fn send_message(&mut self, message: Message) {

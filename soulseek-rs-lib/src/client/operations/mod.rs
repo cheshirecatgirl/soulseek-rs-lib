@@ -107,6 +107,7 @@ impl Client {
                         }
                     }
                     operation @ (ClientOperation::PeerDisconnected(..)
+                    | ClientOperation::PeerSpoke(..)
                     | ClientOperation::PeerConnectFailed(..)
                     | ClientOperation::ChildConnected { .. }) => {
                         Self::on_peers(
@@ -437,7 +438,10 @@ impl Client {
                         // responses) queued while connecting.
                         let queued_messages = client_context
                             .write_safe()
-                            .map(|mut ctx| ctx.take_peer_messages(&username))
+                            .map(|mut ctx| {
+                                ctx.returned(&username);
+                                ctx.take_peer_messages(&username)
+                            })
                             .unwrap_or_default();
                         if let Some(registry) = registry {
                             for filename in files {
