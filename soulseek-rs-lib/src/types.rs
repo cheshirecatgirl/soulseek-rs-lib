@@ -303,7 +303,13 @@ pub struct DownloadMetadata {
 pub struct Download {
     pub username: String,
     pub filename: String,
+    /// Ours: unique among our downloads, and the key they are kept by.
     pub token: u32,
+    /// The peer's: the ticket it offered the file under (TransferRequest),
+    /// which its file connection then quotes. Numbered by the peer, so it
+    /// may equal any of our tokens or another peer's ticket, and is only
+    /// ever matched together with the peer's name.
+    pub peer_token: Option<u32>,
     pub size: u64,
     pub download_directory: String,
     pub status: DownloadStatus,

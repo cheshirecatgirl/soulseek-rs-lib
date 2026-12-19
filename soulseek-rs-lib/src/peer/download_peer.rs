@@ -684,6 +684,7 @@ mod tests {
             username: "peer".to_string(),
             filename: "file.bin".to_string(),
             token: 1,
+            peer_token: None,
             size,
             download_directory: dir.display().to_string(),
             status: DownloadStatus::Queued,

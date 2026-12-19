@@ -6,9 +6,9 @@
 //! rather than have every line that clones it rewritten.
 
 use super::{
-    Arc, Client, ClientContext, ClientOperation, Download, DownloadError,
-    DownloadPeer, DownloadStatus, MessageFactory, PeerMessage, RwLock,
-    RwLockExt, ServerMessage, debug, error, info, thread, trace,
+    Arc, Client, ClientContext, ClientOperation, DownloadError, DownloadPeer,
+    MessageFactory, PeerMessage, RwLock, RwLockExt, ServerMessage, debug,
+    error, info, thread, trace,
 };
 use crate::client::upload_rules::Verdict;
 use crate::message::peer::build_upload_denied;
@@ -23,8 +23,9 @@ impl Client {
         match operation {
             ClientOperation::DownloadFromPeer(token, peer, allowed) => {
                 let maybe_download = match client_context.write_safe() {
+                    // The token is ours, quoted back to us.
                     Ok(mut ctx) => {
-                        ctx.downloads.claim_for_peer(token, &peer.username)
+                        ctx.downloads.claim_ours(token, &peer.username)
                     }
                     Err(e) => {
                         error!("[client] DownloadFromPeer write: {}", e);
@@ -112,33 +113,19 @@ impl Client {
                     }
                 };
 
-                let download_to_update = context
-                    .downloads
-                    .get_by_file(&username, &transfer.filename)
-                    .map(|d| (d.token, d.clone()));
-
                 // A file we never asked for, or asked for and gave up on,
                 // is refused. Saying yes would invite a file connection
                 // carrying a token nothing here is waiting for.
-                let cancelled =
-                    download_to_update.as_ref().is_none_or(|(_, d)| {
-                        matches!(d.status, DownloadStatus::Cancelled)
-                    });
-                if !cancelled
-                    && let Some((old_token, download)) = download_to_update
-                {
-                    trace!(
-                        "[client] UpdateDownloadTokens found {old_token}, transfer: {:?}",
-                        transfer
-                    );
-
-                    context.add_download(Download {
-                        token: transfer.token,
-                        size: transfer.size,
-                        ..download
-                    });
-                    context.remove_download(old_token);
-                }
+                let cancelled = !context.downloads.offered(
+                    &username,
+                    &transfer.filename,
+                    transfer.token,
+                    transfer.size,
+                );
+                trace!(
+                    "[client] UpdateDownloadTokens for {username}, transfer: {:?}, taken: {}",
+                    transfer, !cancelled
+                );
 
                 // Only now invite the file connection: it is
                 // matched by this token, which is recorded as

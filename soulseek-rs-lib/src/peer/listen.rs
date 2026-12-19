@@ -488,6 +488,7 @@ mod tests {
             username: "peer".to_string(),
             filename: "song.mp3".to_string(),
             token,
+            peer_token: None,
             size: 100,
             download_directory: std::env::temp_dir().display().to_string(),
             status: DownloadStatus::Queued,

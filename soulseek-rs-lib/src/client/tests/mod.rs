@@ -22,6 +22,7 @@ fn download(
         username: username.to_string(),
         filename: filename.to_string(),
         token,
+        peer_token: None,
         size: 100,
         download_directory: "test".to_string(),
         status,

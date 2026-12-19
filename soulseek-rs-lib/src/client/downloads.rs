@@ -174,6 +174,7 @@ impl Client {
             username: username.clone(),
             filename,
             token,
+            peer_token: None,
             size,
             download_directory,
             status: DownloadStatus::Queued,

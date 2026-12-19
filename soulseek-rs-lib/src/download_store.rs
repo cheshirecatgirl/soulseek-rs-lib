@@ -91,7 +91,15 @@ impl DownloadStore {
         true
     }
 
-    /// Atomically reserve a queued download for the peer that owns it.
+    /// Atomically reserve a queued download for the peer that owns it, by the
+    /// token its file connection quotes: the ticket the peer offered it under,
+    /// or, for a file the peer has not offered under one, our own token (the
+    /// older way, where we asked with a TransferRequest of our own).
+    ///
+    /// The peer's ticket wins: peers number their tickets as they like, from
+    /// 1 as often as not, so one may equal our token for another of their
+    /// files. Matched by token alone, that wrote one file's bytes under
+    /// another's name.
     ///
     /// Every file-connection direction uses this before opening a partial, so
     /// two sockets cannot both observe `Queued` and write the same target.
@@ -100,10 +108,57 @@ impl DownloadStore {
         token: u32,
         username: &str,
     ) -> Option<Download> {
-        let download = self.get_by_token_mut(token)?;
-        if download.username != username
-            || !matches!(download.status, DownloadStatus::Queued)
-        {
+        let theirs = self.downloads.iter().position(|d| {
+            d.username == username && d.peer_token == Some(token)
+        });
+        let at = theirs.or_else(|| {
+            self.downloads.iter().position(|d| {
+                d.username == username
+                    && d.peer_token.is_none()
+                    && d.token == token
+            })
+        })?;
+        self.claim_at(at)
+    }
+
+    /// Reserve a queued download by our own token, which a peer quotes back
+    /// in its TransferResponse to a TransferRequest of ours.
+    pub fn claim_ours(
+        &mut self,
+        token: u32,
+        username: &str,
+    ) -> Option<Download> {
+        let at = self
+            .downloads
+            .iter()
+            .position(|d| d.username == username && d.token == token)?;
+        self.claim_at(at)
+    }
+
+    /// Record the ticket a peer offers one of our downloads under, and the
+    /// size it gives, on the download itself: its own token, the key it is
+    /// kept by, stays. Returns false when no live request of ours matches.
+    pub fn offered(
+        &mut self,
+        username: &str,
+        filename: &str,
+        ticket: u32,
+        size: u64,
+    ) -> bool {
+        let Some(download) = self.get_by_file_mut(username, filename) else {
+            return false;
+        };
+        if matches!(download.status, DownloadStatus::Cancelled) {
+            return false;
+        }
+        download.peer_token = Some(ticket);
+        download.size = size;
+        true
+    }
+
+    fn claim_at(&mut self, at: usize) -> Option<Download> {
+        let download = &mut self.downloads[at];
+        if !matches!(download.status, DownloadStatus::Queued) {
             return None;
         }
 
@@ -255,6 +310,7 @@ mod tests {
             username: "peer".to_string(),
             filename: format!("file-{token}.mp3"),
             token,
+            peer_token: None,
             size: 100,
             download_directory: "test".to_string(),
             status,
@@ -493,6 +549,89 @@ mod tests {
             }
         ));
         assert!(store.claim_for_peer(1, "peer").is_none());
+    }
+
+    fn of(username: &str, token: u32) -> Download {
+        Download {
+            username: username.to_string(),
+            ..make_download(token, DownloadStatus::Queued)
+        }
+    }
+
+    #[test]
+    fn a_ticket_equal_to_our_token_for_another_file_claims_the_offered_one() {
+        // Five files asked of one peer; the peer offers the first under its
+        // ticket 2, which is our token for the second.
+        let mut store = DownloadStore::new();
+        for token in 1..=5 {
+            store.add(of("peer", token));
+        }
+        assert!(store.offered("peer", "file-1.mp3", 2, 118_525));
+        let claimed = store.claim_for_peer(2, "peer").unwrap();
+        assert_eq!(claimed.filename, "file-1.mp3");
+        assert_eq!(claimed.size, 118_525);
+        // Nothing was lost to the offer: five downloads, each by its own token.
+        assert_eq!(store.tokens(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(store.get_by_token(2).unwrap().filename, "file-2.mp3");
+        // Then the second under ticket 3, our token for the third.
+        assert!(store.offered("peer", "file-2.mp3", 3, 8_424));
+        assert_eq!(
+            store.claim_for_peer(3, "peer").unwrap().filename,
+            "file-2.mp3"
+        );
+    }
+
+    #[test]
+    fn an_offer_under_our_own_token_for_that_file_keeps_it() {
+        let mut store = DownloadStore::new();
+        store.add(of("peer", 7));
+        assert!(store.offered("peer", "file-7.mp3", 7, 100));
+        assert_eq!(
+            store.claim_for_peer(7, "peer").unwrap().filename,
+            "file-7.mp3"
+        );
+    }
+
+    #[test]
+    fn two_peers_offering_under_the_same_ticket_each_claim_their_own() {
+        let mut store = DownloadStore::new();
+        store.add(of("first", 1));
+        store.add(Download {
+            filename: "other.mp3".into(),
+            ..of("second", 2)
+        });
+        assert!(store.offered("first", "file-1.mp3", 9, 100));
+        assert!(store.offered("second", "other.mp3", 9, 100));
+        assert_eq!(
+            store.claim_for_peer(9, "second").unwrap().filename,
+            "other.mp3"
+        );
+        assert_eq!(
+            store.claim_for_peer(9, "first").unwrap().filename,
+            "file-1.mp3"
+        );
+    }
+
+    #[test]
+    fn a_peers_ticket_is_not_taken_for_our_own_token() {
+        // Our TransferRequest's answer quotes our token: never a ticket the
+        // peer gave another file.
+        let mut store = DownloadStore::new();
+        store.add(of("peer", 1));
+        store.add(of("peer", 2));
+        assert!(store.offered("peer", "file-1.mp3", 2, 100));
+        assert_eq!(store.claim_ours(2, "peer").unwrap().filename, "file-2.mp3");
+        assert!(store.claim_ours(2, "other").is_none());
+    }
+
+    #[test]
+    fn a_file_we_did_not_ask_for_or_cancelled_is_not_offered() {
+        let mut store = DownloadStore::new();
+        store.add(of("peer", 1));
+        assert!(!store.offered("peer", "unasked.mp3", 4, 100));
+        store.cancel_by_file("peer", "file-1.mp3");
+        assert!(!store.offered("peer", "file-1.mp3", 4, 100));
+        assert!(store.claim_for_peer(4, "peer").is_none());
     }
 
     #[test]
