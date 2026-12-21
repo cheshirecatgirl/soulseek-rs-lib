@@ -184,6 +184,20 @@ impl DownloadStore {
         Some(download.clone())
     }
 
+    /// End every download still going, as the session it belonged to has.
+    /// What each has on disk is kept, for a later request to go on from.
+    pub fn end_all(&mut self) {
+        for download in &mut self.downloads {
+            if download.status.is_terminal() {
+                continue;
+            }
+            let ended =
+                DownloadStatus::Failed(Some("The session ended".to_string()));
+            download.status = ended.clone();
+            let _ = download.sender.send(ended);
+        }
+    }
+
     pub fn update_queue_position(
         &mut self,
         username: &str,

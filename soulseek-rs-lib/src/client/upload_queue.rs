@@ -717,6 +717,31 @@ mod context_tests {
     }
 
     #[test]
+    fn ending_the_session_stops_the_uploads_still_running() {
+        let (mut ctx, mut token) = context(1);
+        ask(&mut ctx, "first", "f.mp3");
+        offered(&mut ctx, &mut token);
+        let job = ctx.uploads.remove(&1).expect("the offer was recorded");
+        let cancel =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ctx.active_uploads.insert(
+            1,
+            crate::client::ActiveUpload {
+                username: job.downloader,
+                filename: job.virtual_path,
+                size: job.size,
+                bytes_sent: std::sync::Arc::default(),
+                cancel: cancel.clone(),
+                status: UploadStatus::InProgress,
+                started: std::time::Instant::now(),
+            },
+        );
+
+        ctx.end_transfers();
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     fn queued_uploads_are_reported_in_the_order_they_will_be_served() {
         let (mut ctx, mut token) = context(1);
         ctx.set_privileged_users(vec!["donor".to_string()]);

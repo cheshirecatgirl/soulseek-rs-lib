@@ -411,3 +411,66 @@ fn a_live_download_pauses_and_resumes_on_the_same_connection() {
         content
     );
 }
+
+#[test]
+fn a_download_stops_with_its_session_and_goes_on_in_the_next() {
+    let mut subject = Subject::new("resume_ended_subject");
+    let mut control = ControlPeer::register(&subject, "resume_ended_peer");
+    let destination = ScratchDir::new("session-ended");
+    let filename = "ended.bin";
+    let content = binary_payload(6 * 64 * 1024 + 91);
+    let part_path = destination.path().join(format!("{filename}.part"));
+
+    let (statuses, mut peer, offset) = start_download(
+        &subject,
+        &mut control,
+        filename,
+        content.len(),
+        destination.path(),
+    );
+    assert_eq!(offset, 0);
+    let sent = 2 * 64 * 1024;
+    peer.write_all(&content[..sent]).expect("send the start");
+    peer.flush().expect("flush the start");
+    let _ = wait_for_status(&statuses, "initial progress", |status| {
+        matches!(
+            status,
+            DownloadStatus::InProgress { bytes_downloaded, .. }
+                if *bytes_downloaded >= sent as u64
+        )
+    });
+
+    // The peer still has the file open and would send the rest.
+    subject.client.disconnect();
+    let _ = wait_for_status(&statuses, "the end of the session", |status| {
+        matches!(status, DownloadStatus::Failed(_))
+    });
+
+    // Asked for again at once, by a new session, while the old transfer may
+    // still be on its way out: it goes on from what was kept, and nothing the
+    // old one is sent from here on lands in the file.
+    let next = Subject::new("resume_ended_subject");
+    let mut control = ControlPeer::register(&next, "resume_ended_peer");
+    let (statuses, mut again, offset) = start_download(
+        &next,
+        &mut control,
+        filename,
+        content.len(),
+        destination.path(),
+    );
+    assert_eq!(offset, sent as u64, "it goes on from the bytes on disk");
+    let _ = peer.write_all(&vec![0xEE; 64 * 1024]);
+    let _ = peer.flush();
+    again
+        .write_all(&content[sent..])
+        .expect("send the rest to the new session");
+    again.flush().expect("flush the rest");
+    let _ = wait_for_status(&statuses, "Completed", |status| {
+        matches!(status, DownloadStatus::Completed)
+    });
+    assert_eq!(
+        fs::read(destination.path().join(filename)).unwrap(),
+        content
+    );
+    assert!(!part_path.exists());
+}

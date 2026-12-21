@@ -1,8 +1,8 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +18,9 @@ use crate::utils::path::{PART_SUFFIX, expand_tilde};
 const READ_BUFFER_SIZE: usize = 64 * 1024;
 const CANCEL_POLL: Duration = Duration::from_secs(1);
 const STALL_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a transfer waits for another to let go of the same `.part`. One
+/// told to stop does so within [`CANCEL_POLL`].
+const PART_PATIENCE: Duration = Duration::from_secs(5);
 /// Bytes between progress reports. Counting bytes rather than reads keeps
 /// the report volume flat however big a read is, and gives a slow peer's
 /// rate a window wide enough to mean something.
@@ -36,7 +39,15 @@ pub enum DownloadError {
     PathResolutionError(String),
     LockPoisoned,
     Cancelled,
-    IncompleteDownload { received: u64, expected: u64 },
+    /// The download was given up elsewhere, or its session ended, while this
+    /// transfer was still running. Its `.part` stays.
+    Ended,
+    /// The `.part` is held by another transfer that is not letting go.
+    PartInUse,
+    IncompleteDownload {
+        received: u64,
+        expected: u64,
+    },
 }
 
 impl std::fmt::Display for DownloadError {
@@ -61,6 +72,10 @@ impl std::fmt::Display for DownloadError {
             }
             Self::LockPoisoned => write!(f, "Lock poisoned"),
             Self::Cancelled => write!(f, "Download cancelled"),
+            Self::Ended => write!(f, "Download already ended"),
+            Self::PartInUse => {
+                write!(f, "Another download is writing this file")
+            }
             Self::IncompleteDownload { received, expected } => write!(
                 f,
                 "Incomplete download: received {received} of {expected} bytes"
@@ -152,7 +167,11 @@ impl PartFile {
         // persist its username, full remote path, or prior expected size, so
         // equality alone cannot prove that its bytes belong to this transfer.
         // A preview is small enough to always start over.
-        let on_disk = fs::metadata(&path).map_or(0, |m| m.len());
+        let mut file = Self::open_alone(&path)?;
+        let on_disk = file
+            .metadata()
+            .map_err(DownloadError::FileWriteError)?
+            .len();
         let written = if download.preview_bytes.is_some() || on_disk >= expected
         {
             0
@@ -160,12 +179,9 @@ impl PartFile {
             on_disk
         };
 
-        let file = if written > 0 {
-            OpenOptions::new().append(true).open(&path)
-        } else {
-            File::create(&path)
-        }
-        .map_err(DownloadError::FileWriteError)?;
+        file.set_len(written)
+            .and_then(|()| file.seek(SeekFrom::Start(written)))
+            .map_err(DownloadError::FileWriteError)?;
 
         Ok(Self {
             file,
@@ -173,6 +189,37 @@ impl PartFile {
             written,
             expected,
         })
+    }
+
+    /// Open the `.part` with nobody else writing it.
+    ///
+    /// The file may still be in the hands of a transfer that was told to stop
+    /// a moment ago, from a session since replaced; two at once would leave a
+    /// file of the right length and the wrong bytes. A file system without
+    /// locks is written without one, as before.
+    fn open_alone(path: &Path) -> Result<File, DownloadError> {
+        let deadline = Instant::now() + PART_PATIENCE;
+        loop {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(DownloadError::FileWriteError)?;
+            match file.try_lock() {
+                // The one before may have finished in between, and renamed
+                // the file this handle is on to its final name.
+                Ok(()) if path.exists() => return Ok(file),
+                Ok(()) => continue,
+                Err(TryLockError::Error(_)) => return Ok(file),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(DownloadError::PartInUse);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Peers can coalesce trailing bytes into the last chunk, so overshoot past
@@ -514,6 +561,9 @@ impl DownloadPeer {
                 part.discard();
                 return Err(DownloadError::Cancelled);
             }
+            if status.is_terminal() {
+                return Err(DownloadError::Ended);
+            }
             if matches!(status, DownloadStatus::Paused { .. }) {
                 drop(context);
                 if let Err(error) =
@@ -555,6 +605,9 @@ impl DownloadPeer {
 
             if matches!(status, DownloadStatus::Cancelled) {
                 return Err(DownloadError::Cancelled);
+            }
+            if status.is_terminal() {
+                return Err(DownloadError::Ended);
             }
             if !matches!(status, DownloadStatus::Paused { .. }) {
                 return Ok(waited);
@@ -743,6 +796,38 @@ mod tests {
             Ok(false)
         ));
         let _ = resumer.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_part_is_written_by_one_transfer_at_a_time() {
+        let dir = scratch_dir("one-writer");
+        let mut first = PartFile::open(&download_into(&dir, 8)).unwrap();
+        first.write(b"0123").unwrap();
+
+        // Let go of partway, the next goes on from there.
+        let waiting = {
+            let download = download_into(&dir, 8);
+            std::thread::spawn(move || PartFile::open(&download))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!waiting.is_finished(), "it waits for the file");
+        drop(first);
+        let mut second = waiting.join().unwrap().unwrap();
+        assert_eq!(second.written, 4);
+
+        // Finished meanwhile, the next starts a file of its own rather than
+        // going on in the one that was just renamed.
+        second.write(b"4567").unwrap();
+        let waiting = {
+            let download = download_into(&dir, 8);
+            std::thread::spawn(move || PartFile::open(&download))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        second.finish().unwrap();
+        let third = waiting.join().unwrap().unwrap();
+        assert_eq!(third.written, 0);
+        assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"01234567");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
