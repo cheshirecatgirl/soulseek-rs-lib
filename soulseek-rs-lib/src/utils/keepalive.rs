@@ -63,11 +63,27 @@ fn set_option(
     }
 }
 
-// ponytail: Windows wants WSAIoctl(SIO_KEEPALIVE_VALS); wire it when the
-// daemon ships there.
-#[cfg(not(unix))]
+/// The same through `SIO_KEEPALIVE_VALS`: ten seconds idle, a probe every two,
+/// and ten of them, which is the count Windows keeps to by itself.
+#[cfg(windows)]
+pub fn set_keepalive(stream: &TcpStream) -> io::Result<()> {
+    use std::time::Duration;
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(2));
+    socket2::SockRef::from(stream).set_tcp_keepalive(&probes)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn set_keepalive(_stream: &TcpStream) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+pub fn keepalive_enabled(stream: &TcpStream) -> bool {
+    socket2::SockRef::from(stream)
+        .keepalive()
+        .is_ok_and(|on| on)
 }
 
 #[cfg(all(test, unix))]
@@ -88,7 +104,7 @@ pub fn keepalive_enabled(stream: &TcpStream) -> bool {
     rc == 0 && value != 0
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[test]
 fn keepalive_is_off_until_asked_for() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
