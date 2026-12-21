@@ -154,7 +154,11 @@ impl Client {
         Ok(())
     }
 
-    /// Close the server connection and every peer connection.
+    /// Close the server connection and every peer connection, the ones files
+    /// are moving over included.
+    ///
+    /// A download cut short keeps its `.part`, for the next session to go on
+    /// from; an upload stops, and its peer asks again when it likes.
     ///
     /// The server sees the socket close and marks us offline, which is what
     /// releases the username: a client that simply goes out of scope without
@@ -174,6 +178,7 @@ impl Client {
                 // Dropping our end of the operations channel is what lets its
                 // thread finish once the peers and the listener have gone.
                 ctx.operations = None;
+                ctx.end_transfers();
                 ctx.peer_registry.clone()
             }
             Err(_) => None,

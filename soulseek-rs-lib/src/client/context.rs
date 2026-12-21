@@ -827,6 +827,18 @@ impl ClientContext {
             .unwrap_or_default()
     }
 
+    /// Stop every file still moving, in either direction. Each transfer has
+    /// a thread and a socket of its own, which closing the server and control
+    /// connections does not reach.
+    pub(crate) fn end_transfers(&mut self) {
+        self.downloads.end_all();
+        for upload in self.active_uploads.values() {
+            upload
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Drop peer messages nobody could deliver within
     /// [`PENDING_PEER_TTL`]: the searcher went offline, or never existed.
     pub(crate) fn expire_pending_peer_messages(&mut self, now: Instant) {

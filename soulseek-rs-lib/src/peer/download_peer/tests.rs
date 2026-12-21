@@ -563,3 +563,35 @@ fn a_cap_larger_than_the_file_is_just_the_file() {
     part.write(&[3u8; 10]).unwrap();
     assert!(part.is_complete());
 }
+
+#[test]
+fn a_part_is_written_by_one_transfer_at_a_time() {
+    let dir = scratch_dir("one-writer");
+    let mut first = PartFile::open(&download_into(&dir, 8)).unwrap();
+    first.write(b"0123").unwrap();
+
+    // Let go of partway, the next goes on from there.
+    let waiting = {
+        let download = download_into(&dir, 8);
+        std::thread::spawn(move || PartFile::open(&download))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!waiting.is_finished(), "it waits for the file");
+    drop(first);
+    let mut second = waiting.join().unwrap().unwrap();
+    assert_eq!(second.written, 4);
+
+    // Finished meanwhile, the next starts a file of its own rather than
+    // going on in the one that was just renamed.
+    second.write(b"4567").unwrap();
+    let waiting = {
+        let download = download_into(&dir, 8);
+        std::thread::spawn(move || PartFile::open(&download))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    second.finish().unwrap();
+    let third = waiting.join().unwrap().unwrap();
+    assert_eq!(third.written, 0);
+    assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"01234567");
+    let _ = std::fs::remove_dir_all(&dir);
+}

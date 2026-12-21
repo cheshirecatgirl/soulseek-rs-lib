@@ -6,6 +6,9 @@ use crate::types::{Download, DownloadStatus};
 /// list — a status poll, the daemon's periodic save — walks all of it.
 pub const MAX_FINISHED_DOWNLOADS: usize = 1000;
 
+/// Why a download that was cut short by [`DownloadStore::end_all`] failed.
+const SESSION_ENDED: &str = "The session ended";
+
 #[derive(Default)]
 pub struct DownloadStore {
     downloads: Vec<Download>,
@@ -66,11 +69,17 @@ impl DownloadStore {
     /// Delete the partials of failed downloads that have just left the list.
     /// A failed transfer keeps its partial so a retry can resume it; once no
     /// listed download would, nothing accounts for the file any more and a
-    /// daemon would collect them for as long as it runs.
+    /// daemon would collect them for as long as it runs. One the session cut
+    /// short is the next session's to go on from, listed or not.
     fn forget_partials(&self, forgotten: &[Download]) {
         let mut failed = forgotten
             .iter()
-            .filter(|d| matches!(d.status, DownloadStatus::Failed(_)))
+            .filter(|d| match &d.status {
+                DownloadStatus::Failed(reason) => {
+                    reason.as_deref() != Some(SESSION_ENDED)
+                }
+                _ => false,
+            })
             .peekable();
         if failed.peek().is_none() {
             return;
@@ -308,6 +317,19 @@ impl DownloadStore {
         let cancelled = download.clone();
         self.prune_finished(MAX_FINISHED_DOWNLOADS);
         Some(cancelled)
+    }
+
+    /// End every download still going, as the session it belonged to has.
+    /// What each has on disk is kept, for a later request to go on from.
+    pub fn end_all(&mut self) {
+        for download in &mut self.downloads {
+            if download.status.is_terminal() {
+                continue;
+            }
+            let ended = DownloadStatus::Failed(Some(SESSION_ENDED.to_string()));
+            download.status = ended.clone();
+            let _ = download.sender.send(ended);
+        }
     }
 
     pub fn update_queue_position(
@@ -953,6 +975,21 @@ mod tests {
         assert!(!forgotten.exists(), "and its partial goes with it");
         assert!(kept.exists(), "a failed download still listed can resume");
         clean_up(&kept);
+    }
+
+    #[test]
+    fn what_the_session_cut_short_keeps_its_partial_for_the_next() {
+        let (mut running, partial) = failed_with_a_partial("ended", 1);
+        running.status = DownloadStatus::Queued;
+        let mut store = DownloadStore::new();
+        store.add(running);
+
+        store.end_all();
+        finish(&mut store, MAX_FINISHED_DOWNLOADS);
+
+        assert!(store.get_by_token(1).is_none(), "evicted as any other");
+        assert!(partial.exists(), "but the next session goes on from it");
+        clean_up(&partial);
     }
 
     #[test]
