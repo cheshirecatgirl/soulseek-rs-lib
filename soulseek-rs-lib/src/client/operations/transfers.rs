@@ -64,7 +64,8 @@ impl Client {
                         Ok((download, filename)) => {
                             info!(
                                 "Successfully downloaded {} bytes to {}",
-                                download.size, filename
+                                download.size,
+                                filename.display()
                             );
                         }
                         Err(DownloadError::Cancelled) => {}

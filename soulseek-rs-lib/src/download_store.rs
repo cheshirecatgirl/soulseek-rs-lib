@@ -1,8 +1,13 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use crate::types::{Download, DownloadStatus};
 
 #[derive(Default)]
 pub struct DownloadStore {
     downloads: Vec<Download>,
+    /// Where each finished file ended up, by token.
+    saved: HashMap<u32, PathBuf>,
 }
 
 impl DownloadStore {
@@ -182,6 +187,27 @@ impl DownloadStore {
         download.status = DownloadStatus::Cancelled;
         let _ = download.sender.send(DownloadStatus::Cancelled);
         Some(download.clone())
+    }
+
+    /// Record a download as completed, and where its file is. False, with
+    /// nothing changed, when it had already ended.
+    pub fn finished(&mut self, token: u32, file: PathBuf) -> bool {
+        let done = self.update_status(token, DownloadStatus::Completed);
+        if done {
+            self.saved.insert(token, file);
+        }
+        done
+    }
+
+    /// Where a completed download's file is.
+    #[must_use]
+    pub fn saved_path(&self, username: &str, filename: &str) -> Option<&Path> {
+        self.downloads
+            .iter()
+            .rev()
+            .filter(|d| d.username == username && d.filename == filename)
+            .find_map(|d| self.saved.get(&d.token))
+            .map(PathBuf::as_path)
     }
 
     /// End every download still going, as the session it belonged to has.

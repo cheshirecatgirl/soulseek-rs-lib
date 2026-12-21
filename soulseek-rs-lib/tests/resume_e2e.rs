@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use soulseek_rs::message::Message;
 use soulseek_rs::{
     Client, ClientSettings, ClientVersion, DownloadStatus, PeerAddress,
+    part_file,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -282,7 +283,7 @@ fn an_actual_short_transfer_resumes_opaque_bytes() {
     let content = binary_payload(3 * 64 * 1024 + 257);
     let filename = "opaque.bin";
     let interrupt_at = 64 * 1024 + 1;
-    let part_path = destination.path().join(format!("{filename}.part"));
+    let part_path = part_file(destination.path(), &control.username, filename);
     let final_path = destination.path().join(filename);
 
     assert!(content.contains(&0));
@@ -350,7 +351,7 @@ fn a_live_download_pauses_and_resumes_on_the_same_connection() {
     let destination = ScratchDir::new("pause-resume");
     let filename = "paused.bin";
     let content = binary_payload(5 * 64 * 1024 + 257);
-    let part_path = destination.path().join(format!("{filename}.part"));
+    let part_path = part_file(destination.path(), &control.username, filename);
 
     let (statuses, mut peer, offset) = start_download(
         &subject,
@@ -419,7 +420,7 @@ fn a_download_stops_with_its_session_and_goes_on_in_the_next() {
     let destination = ScratchDir::new("session-ended");
     let filename = "ended.bin";
     let content = binary_payload(6 * 64 * 1024 + 91);
-    let part_path = destination.path().join(format!("{filename}.part"));
+    let part_path = part_file(destination.path(), &control.username, filename);
 
     let (statuses, mut peer, offset) = start_download(
         &subject,
@@ -473,4 +474,70 @@ fn a_download_stops_with_its_session_and_goes_on_in_the_next() {
         content
     );
     assert!(!part_path.exists());
+}
+
+/// Send a whole file as the peer has it, and wait until it is kept.
+fn fetch(
+    subject: &Subject,
+    control: &mut ControlPeer,
+    filename: &str,
+    content: &[u8],
+    destination: &Path,
+) -> PathBuf {
+    let (statuses, mut peer, offset) =
+        start_download(subject, control, filename, content.len(), destination);
+    peer.write_all(&content[offset as usize..])
+        .expect("send the file");
+    peer.flush().expect("flush the file");
+    let _ = wait_for_status(&statuses, "Completed", |status| {
+        matches!(status, DownloadStatus::Completed)
+    });
+    subject
+        .client
+        .saved_path(&control.username, filename)
+        .expect("a completed download says where it is")
+}
+
+#[test]
+fn two_peoples_copies_of_one_track_are_kept_apart() {
+    let subject = Subject::new("resume_apart_subject");
+    let destination = ScratchDir::new("kept-apart");
+    let filename = "01 - Intro.bin";
+    let theirs = binary_payload(3 * 64 * 1024);
+    let others: Vec<u8> = theirs.iter().map(|byte| !byte).collect();
+
+    // One person's copy stops partway.
+    let mut first = ControlPeer::register(&subject, "resume_apart_first");
+    let (statuses, mut peer, _) = start_download(
+        &subject,
+        &mut first,
+        filename,
+        theirs.len(),
+        destination.path(),
+    );
+    peer.write_all(&theirs[..64 * 1024]).expect("send a part");
+    peer.shutdown(Shutdown::Write).expect("stop partway");
+    let _ = wait_for_status(&statuses, "Failed", |status| {
+        matches!(status, DownloadStatus::Failed(_))
+    });
+
+    // Another's, of the same name and length, starts from its own beginning.
+    let mut second = ControlPeer::register(&subject, "resume_apart_second");
+    let saved =
+        fetch(&subject, &mut second, filename, &others, destination.path());
+    assert_eq!(saved, destination.path().join(filename));
+    assert_eq!(fs::read(&saved).unwrap(), others);
+
+    // And the first, gone on with, finishes as itself, beside it.
+    let saved =
+        fetch(&subject, &mut first, filename, &theirs, destination.path());
+    assert_eq!(saved, destination.path().join("01 - Intro (1).bin"));
+    assert_eq!(fs::read(&saved).unwrap(), theirs);
+    assert_eq!(fs::read(destination.path().join(filename)).unwrap(), others);
+
+    // The same file once more is the same file, not a third.
+    let saved =
+        fetch(&subject, &mut second, filename, &others, destination.path());
+    assert_eq!(saved, destination.path().join(filename));
+    assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 2);
 }

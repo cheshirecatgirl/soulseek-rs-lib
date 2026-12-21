@@ -11,7 +11,8 @@ use crate::client::ClientContext;
 use crate::message::server::MessageFactory;
 use crate::trace;
 use crate::types::{Download, DownloadStatus};
-use crate::utils::path::{PART_SUFFIX, expand_tilde};
+use crate::utils::md5::md5;
+use crate::utils::path::{PART_SUFFIX, expand_tilde, safe_name};
 
 /// Read in 64 KiB slices: an eighth of the syscalls of the 8 KiB reads before,
 /// and what a fast peer fills per read. slskd reads 256 KiB, Nicotine+ ~50 KiB.
@@ -21,6 +22,8 @@ const STALL_DEADLINE: Duration = Duration::from_secs(30);
 /// How long a transfer waits for another to let go of the same `.part`. One
 /// told to stop does so within [`CANCEL_POLL`].
 const PART_PATIENCE: Duration = Duration::from_secs(5);
+/// How much of a file's name its `.part` keeps.
+const PART_NAME_BYTES: usize = 200;
 /// Bytes between progress reports. Counting bytes rather than reads keeps
 /// the report volume flat however big a read is, and gives a slow peer's
 /// rate a window wide enough to mean something.
@@ -86,21 +89,77 @@ impl std::fmt::Display for DownloadError {
 
 impl std::error::Error for DownloadError {}
 
-fn extract_filename_from_path(full_path: &str) -> &str {
-    full_path
-        .split(['/', '\\'])
-        .next_back()
-        .unwrap_or(full_path)
+/// Where the bytes of `filename` from `username` collect until it is whole:
+/// beside where it will end up, named after it and after whose it is.
+///
+/// Two people's copies of one track share a name and seldom their bytes, so
+/// a transfer that went on from the other's would come out the right length
+/// and the wrong file.
+#[must_use]
+pub fn part_file(directory: &Path, username: &str, filename: &str) -> PathBuf {
+    let name = safe_name(filename);
+    // Room for what is added, within the 255 bytes a name may have.
+    let mut kept = name.len().min(PART_NAME_BYTES);
+    while !name.is_char_boundary(kept) {
+        kept -= 1;
+    }
+    let whose = md5(&format!("{username}\n{filename}"));
+    directory.join(format!("{}.{}{PART_SUFFIX}", &name[..kept], &whose[..8]))
 }
 
-fn part_path(final_path: &str) -> String {
-    format!("{final_path}{PART_SUFFIX}")
+pub fn part_path_of(download: &Download) -> Option<PathBuf> {
+    let final_path = resolve_download_path(download).ok()?;
+    let directory = Path::new(&final_path).parent()?;
+    Some(part_file(directory, &download.username, &download.filename))
 }
 
-pub fn part_path_of(download: &Download) -> Option<String> {
-    resolve_download_path(download)
-        .ok()
-        .map(|path| part_path(&path))
+/// Whether two files hold the same bytes. Unreadable is different.
+fn same_bytes(one: &Path, other: &Path) -> io::Result<bool> {
+    let (mut one, mut other) = (File::open(one)?, File::open(other)?);
+    if one.metadata()?.len() != other.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left = vec![0u8; READ_BUFFER_SIZE];
+    let mut right = vec![0u8; READ_BUFFER_SIZE];
+    loop {
+        let read = one.read(&mut left)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        other.read_exact(&mut right[..read])?;
+        if left[..read] != right[..read] {
+            return Ok(false);
+        }
+    }
+}
+
+/// `path`, or if something is there already, the first of `name (1).ext`,
+/// `name (2).ext` and so on that is not.
+fn free_name(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ending = path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    std::iter::once(path.to_path_buf())
+        .chain(
+            (1..=u32::MAX)
+                .map(|n| path.with_file_name(format!("{stem} ({n}){ending}"))),
+        )
+        .find(|candidate| !candidate.exists())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// What to call the file at `from` when it is moved to `to`: that, unless a
+/// different file has the name already, which is left alone and the next free
+/// name given instead.
+#[must_use]
+pub fn settled_name(from: &Path, to: &Path) -> PathBuf {
+    if same_bytes(from, to).unwrap_or(false) {
+        to.to_path_buf()
+    } else {
+        free_name(to)
+    }
 }
 
 /// Where a download's bytes end up: its configured directory (falling back
@@ -125,8 +184,7 @@ fn resolve_download_path(download: &Download) -> Result<String, DownloadError> {
             .to_path_buf();
     }
 
-    let final_path =
-        expanded_path.join(extract_filename_from_path(&download.filename));
+    let final_path = expanded_path.join(safe_name(&download.filename));
 
     final_path
         .to_str()
@@ -143,15 +201,20 @@ fn resolve_download_path(download: &Download) -> Result<String, DownloadError> {
 /// behind what it managed to fetch and the next attempt can pick up from there.
 struct PartFile {
     file: File,
-    final_path: String,
+    path: PathBuf,
+    final_path: PathBuf,
     written: u64,
     expected: u64,
 }
 
 impl PartFile {
     fn open(download: &Download) -> Result<Self, DownloadError> {
-        let final_path = resolve_download_path(download)?;
-        let path = PathBuf::from(part_path(&final_path));
+        let final_path = PathBuf::from(resolve_download_path(download)?);
+        let path = part_file(
+            final_path.parent().unwrap_or_else(|| Path::new("")),
+            &download.username,
+            &download.filename,
+        );
 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -163,9 +226,9 @@ impl PartFile {
             .preview_bytes
             .map_or(download.size, |cap| cap.min(download.size));
 
-        // A `.part` at or beyond the advertised size is restarted. We do not
-        // persist its username, full remote path, or prior expected size, so
-        // equality alone cannot prove that its bytes belong to this transfer.
+        // A `.part` at or beyond the advertised size is restarted: the peer
+        // may have replaced the file since, and a length alone cannot prove
+        // that these are the bytes it has now.
         // A preview is small enough to always start over.
         let mut file = Self::open_alone(&path)?;
         let on_disk = file
@@ -185,6 +248,7 @@ impl PartFile {
 
         Ok(Self {
             file,
+            path,
             final_path,
             written,
             expected,
@@ -241,12 +305,22 @@ impl PartFile {
 
     fn discard(self) {
         drop(self.file);
-        let _ = fs::remove_file(part_path(&self.final_path));
+        let _ = fs::remove_file(self.path);
     }
 
+    /// Whether the file is already here, under its own name, byte for byte.
+    fn is_here(&self) -> bool {
+        self.is_complete()
+            && same_bytes(&self.path, &self.final_path).unwrap_or(false)
+    }
+
+    /// Give the file its name, and return it. Another file that has the name
+    /// already is not replaced: this one takes the next that is free, unless
+    /// `here` says the other is the same file.
+    ///
     /// A short transfer is a failure, and the `.part` stays put so the next
     /// attempt can resume it.
-    fn finish(self) -> Result<String, DownloadError> {
+    fn finish(self, here: bool) -> Result<PathBuf, DownloadError> {
         if !self.is_complete() {
             return Err(DownloadError::IncompleteDownload {
                 received: self.written,
@@ -254,9 +328,13 @@ impl PartFile {
             });
         }
         drop(self.file);
-        fs::rename(part_path(&self.final_path), &self.final_path)
-            .map_err(DownloadError::FileWriteError)?;
-        Ok(self.final_path)
+        let to = if here {
+            self.final_path
+        } else {
+            free_name(&self.final_path)
+        };
+        fs::rename(&self.path, &to).map_err(DownloadError::FileWriteError)?;
+        Ok(to)
     }
 }
 
@@ -381,7 +459,7 @@ impl DownloadPeer {
         client_context: &Arc<RwLock<ClientContext>>,
         download: Option<Download>,
         matched_download: &mut Option<Download>,
-    ) -> Result<(Download, String), DownloadError> {
+    ) -> Result<(Download, PathBuf), DownloadError> {
         let mut read_buffer = vec![0u8; READ_BUFFER_SIZE];
         let mut bytes_since_last_update = 0usize;
         let mut last_update_time = Instant::now();
@@ -546,7 +624,9 @@ impl DownloadPeer {
         client_context: &Arc<RwLock<ClientContext>>,
         download: &Download,
         part: PartFile,
-    ) -> Result<String, DownloadError> {
+    ) -> Result<PathBuf, DownloadError> {
+        // Read before the lock is taken: it can be a long file.
+        let here = part.is_here();
         loop {
             let mut context = client_context
                 .write()
@@ -577,10 +657,10 @@ impl DownloadPeer {
                 continue;
             }
 
-            let final_path = part.finish()?;
+            let final_path = part.finish(here)?;
             if !context
                 .downloads
-                .update_status(download.token, DownloadStatus::Completed)
+                .finished(download.token, final_path.clone())
             {
                 return Err(DownloadError::TokenNotFound(download.token));
             }
@@ -623,7 +703,7 @@ impl DownloadPeer {
         client_context: Arc<RwLock<ClientContext>>,
         download: Option<Download>,
         stream: Option<TcpStream>,
-    ) -> Result<(Download, String), DownloadError> {
+    ) -> Result<(Download, PathBuf), DownloadError> {
         let mut matched_download = download.clone();
         let result: Result<_, DownloadError> = (|| {
             trace!(
@@ -656,7 +736,9 @@ impl DownloadPeer {
 
             trace!(
                 "[download_peer:{}] download completed successfully: {} bytes, saved to: {}",
-                self.username, download.size, final_path
+                self.username,
+                download.size,
+                final_path.display()
             );
 
             Ok((download, final_path))
@@ -677,9 +759,7 @@ impl DownloadPeer {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DownloadError, DownloadPeer, PartFile, extract_filename_from_path,
-    };
+    use super::{DownloadError, DownloadPeer, PartFile};
     use crate::client::ClientContext;
     use crate::types::{Download, DownloadMetadata, DownloadStatus};
     use std::sync::{Arc, RwLock, mpsc};
@@ -702,7 +782,7 @@ mod tests {
         part.write(&[7u8; 64]).unwrap();
 
         assert!(part.is_complete(), "the cap is the whole of a preview");
-        let path = part.finish().unwrap();
+        let path = part.finish(false).unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             16,
@@ -716,7 +796,7 @@ mod tests {
         let mut download = download_into(&dir, 1_000_000);
         download.preview_bytes = Some(32);
 
-        std::fs::write(dir.join("file.bin.part"), [1u8; 32]).unwrap();
+        std::fs::write(part_in(&dir), [1u8; 32]).unwrap();
         let again = PartFile::open(&download).unwrap();
         assert_eq!(again.written, 0);
     }
@@ -730,6 +810,10 @@ mod tests {
         let mut part = PartFile::open(&download).unwrap();
         part.write(&[3u8; 10]).unwrap();
         assert!(part.is_complete());
+    }
+
+    fn part_in(dir: &std::path::Path) -> std::path::PathBuf {
+        super::part_file(dir, "peer", "file.bin")
     }
 
     fn download_into(dir: &std::path::Path, size: u64) -> Download {
@@ -753,7 +837,7 @@ mod tests {
         let dir = scratch_dir("discard");
         let mut part = PartFile::open(&download_into(&dir, 8)).unwrap();
         part.write(b"data").unwrap();
-        let path = dir.join("file.bin.part");
+        let path = part_in(&dir);
         assert!(path.exists());
 
         part.discard();
@@ -824,7 +908,7 @@ mod tests {
             std::thread::spawn(move || PartFile::open(&download))
         };
         std::thread::sleep(std::time::Duration::from_millis(200));
-        second.finish().unwrap();
+        second.finish(false).unwrap();
         let third = waiting.join().unwrap().unwrap();
         assert_eq!(third.written, 0);
         assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"01234567");
@@ -941,7 +1025,7 @@ mod tests {
                 .status,
             DownloadStatus::Failed(_)
         ));
-        assert_eq!(std::fs::read(dir.join("file.bin.part")).unwrap(), b"0123");
+        assert_eq!(std::fs::read(part_in(&dir)).unwrap(), b"0123");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -982,7 +1066,7 @@ mod tests {
             worker.join().unwrap(),
             Err(DownloadError::TokenNotFound(1))
         ));
-        assert!(!dir.join("file.bin.part").exists());
+        assert!(!part_in(&dir).exists());
         assert!(matches!(
             context
                 .read()
@@ -1012,7 +1096,7 @@ mod tests {
             DownloadPeer::start_transfer(download, &mut stream, &context);
 
         assert!(matches!(outcome, Err(DownloadError::Cancelled)));
-        assert!(!dir.join("file.bin.part").exists(), "no .part is opened");
+        assert!(!part_in(&dir).exists(), "no .part is opened");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1022,7 +1106,7 @@ mod tests {
 
         let mut part = PartFile::open(&download_into(&dir, 4)).unwrap();
         part.write(b"data").unwrap();
-        let final_path = part.finish().unwrap();
+        let final_path = part.finish(false).unwrap();
 
         assert_eq!(
             std::path::Path::new(&final_path).parent(),
@@ -1036,17 +1120,17 @@ mod tests {
     #[test]
     fn a_partial_file_sets_the_resume_offset() {
         let dir = scratch_dir("resume");
-        std::fs::write(dir.join("file.bin.part"), b"0123").unwrap();
+        std::fs::write(part_in(&dir), b"0123").unwrap();
 
         let mut part = PartFile::open(&download_into(&dir, 10)).unwrap();
         assert_eq!(part.written, 4, "resume from what is already on disk");
 
         part.write(b"456789").unwrap();
-        let final_path = part.finish().unwrap();
+        let final_path = part.finish(false).unwrap();
 
         assert_eq!(std::fs::read(&final_path).unwrap(), b"0123456789");
         assert!(
-            !dir.join("file.bin.part").exists(),
+            !part_in(&dir).exists(),
             "the .part is renamed, not left behind"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -1057,16 +1141,16 @@ mod tests {
         // With no persisted transfer identity, length alone cannot distinguish
         // a final write awaiting rename from unrelated same-sized content.
         let dir = scratch_dir("complete");
-        std::fs::write(dir.join("file.bin.part"), b"0123456789").unwrap();
+        std::fs::write(part_in(&dir), b"0123456789").unwrap();
 
         let mut part = PartFile::open(&download_into(&dir, 10)).unwrap();
         assert_eq!(part.written, 0);
         assert!(!part.is_complete());
 
         part.write(b"abcdefghij").unwrap();
-        let final_path = part.finish().unwrap();
+        let final_path = part.finish(false).unwrap();
         assert_eq!(std::fs::read(final_path).unwrap(), b"abcdefghij");
-        assert!(!dir.join("file.bin.part").exists());
+        assert!(!part_in(&dir).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1107,7 +1191,7 @@ mod tests {
             worker.join().unwrap(),
             Err(DownloadError::Cancelled)
         ));
-        assert!(!dir.join("file.bin.part").exists());
+        assert!(!part_in(&dir).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1115,13 +1199,13 @@ mod tests {
     fn an_oversized_partial_file_restarts_from_zero() {
         // Left over from a different transfer — not a valid resume point.
         let dir = scratch_dir("stale");
-        std::fs::write(dir.join("file.bin.part"), vec![9u8; 40]).unwrap();
+        std::fs::write(part_in(&dir), vec![9u8; 40]).unwrap();
 
         let mut part = PartFile::open(&download_into(&dir, 10)).unwrap();
         assert_eq!(part.written, 0);
 
         part.write(&(0..10).collect::<Vec<u8>>()).unwrap();
-        let final_path = part.finish().unwrap();
+        let final_path = part.finish(false).unwrap();
         assert_eq!(
             std::fs::read(final_path).unwrap(),
             (0..10).collect::<Vec<u8>>()
@@ -1136,14 +1220,14 @@ mod tests {
         part.write(b"01234").unwrap();
 
         assert!(matches!(
-            part.finish(),
+            part.finish(false),
             Err(DownloadError::IncompleteDownload {
                 received: 5,
                 expected: 10
             })
         ));
         assert_eq!(
-            std::fs::read(dir.join("file.bin.part")).unwrap(),
+            std::fs::read(part_in(&dir)).unwrap(),
             b"01234",
             "the partial stays on disk for the next attempt"
         );
@@ -1159,7 +1243,7 @@ mod tests {
 
         assert!(part.is_complete());
         assert_eq!(
-            std::fs::read(part.finish().unwrap()).unwrap(),
+            std::fs::read(part.finish(false).unwrap()).unwrap(),
             (0..10).collect::<Vec<u8>>()
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -1197,18 +1281,15 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_filename_from_path() {
-        assert_eq!(extract_filename_from_path("/path/to/file.mp3"), "file.mp3");
+    fn a_name_is_the_last_part_of_either_kind_of_path() {
+        assert_eq!(super::safe_name("/path/to/file.mp3"), "file.mp3");
+        assert_eq!(super::safe_name("C:\\path\\to\\file.mp3"), "file.mp3");
         assert_eq!(
-            extract_filename_from_path("C:\\path\\to\\file.mp3"),
-            "file.mp3"
-        );
-        assert_eq!(
-            extract_filename_from_path(
+            super::safe_name(
                 "@@bhfrv\\Soulseek Downloads\\complete\\Beatport Top Deep House (2021)\\michel test file.mp3"
             ),
             "michel test file.mp3"
         );
-        assert_eq!(extract_filename_from_path("file.mp3"), "file.mp3");
+        assert_eq!(super::safe_name("file.mp3"), "file.mp3");
     }
 }

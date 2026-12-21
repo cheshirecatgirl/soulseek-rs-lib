@@ -27,7 +27,7 @@ use soulseek_rs::message::distributed;
 use soulseek_rs::message::server::MessageFactory;
 use soulseek_rs::{
     Client, ClientSettings, ClientVersion, ConnectionType, DownloadStatus,
-    PeerAddress, SessionLoss, UploadStatus,
+    PeerAddress, SessionLoss, UploadStatus, part_file,
 };
 
 /// Only one test at a time may drive a server.
@@ -1053,7 +1053,7 @@ fn cancel_mid_transfer(peer_username: &str, stall_after: Option<usize>) {
         )
         .expect("start download");
 
-    let part = download_dir.join(format!("{filename}.part"));
+    let part = part_file(&download_dir, peer_username, filename);
     assert!(
         wait_for(|| part.exists()),
         "the transfer should be streaming"
@@ -1175,7 +1175,9 @@ fn a_cancelled_queued_download_declines_the_peers_offer() {
     assert!(client.get_all_downloads().iter().any(|d| {
         d.filename == filename && matches!(d.status, DownloadStatus::Cancelled)
     }));
-    assert!(!download_dir.join(format!("{filename}.part")).exists());
+    assert!(
+        !part_file(&download_dir, "e2e_cancel_queued_peer", filename).exists()
+    );
     let _ = std::fs::remove_dir_all(&download_dir);
 }
 
@@ -1288,7 +1290,7 @@ fn an_interrupted_download_resumes_from_its_partial_file() {
 
     // Stand in for a transfer that died after 800 of 2000 bytes.
     std::fs::write(
-        download_dir.join(format!("{filename}.part")),
+        part_file(&download_dir, "e2e_resume_peer", filename),
         &content[..already_have],
     )
     .expect("seed the partial file");
@@ -1341,7 +1343,7 @@ fn an_interrupted_download_resumes_from_its_partial_file() {
         "the resumed prefix and the fetched tail should form the whole file"
     );
     assert!(
-        !download_dir.join(format!("{filename}.part")).exists(),
+        !part_file(&download_dir, "e2e_resume_peer", filename).exists(),
         "the .part should be renamed away once complete"
     );
 

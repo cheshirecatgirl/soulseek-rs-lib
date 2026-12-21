@@ -5,8 +5,8 @@ pub mod upload_peer;
 // Export actor types
 pub use crate::actor::peer_actor::PeerMessage;
 
-pub use download_peer::part_path_of;
 pub use download_peer::{DownloadError, DownloadPeer};
+pub use download_peer::{part_file, part_path_of, settled_name};
 
 use crate::message::Message;
 use core::fmt;

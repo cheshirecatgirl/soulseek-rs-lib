@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use super::{
     Arc, Client, ClientContext, Download, DownloadMetadata, DownloadStatus,
     Receiver, Result, RwLock, RwLockExt, Sender, error, info, mpsc,
@@ -225,6 +227,22 @@ impl Client {
         }
 
         Ok((download, download_receiver))
+    }
+
+    /// Where a completed download's file is. Usually the folder asked for and
+    /// the last part of the peer's path; a different file already there under
+    /// that name is not replaced, and then this one has `(1)` in its name.
+    #[must_use]
+    pub fn saved_path(
+        &self,
+        username: &str,
+        filename: &str,
+    ) -> Option<PathBuf> {
+        let context = self.context.read_safe().ok()?;
+        context
+            .downloads
+            .saved_path(username, filename)
+            .map(Path::to_path_buf)
     }
 
     /// Fail every still-`Queued` download for `username`, both on the caller's
