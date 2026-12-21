@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use crate::peer::part_path_of;
 use crate::types::{Download, DownloadStatus};
 
@@ -12,6 +15,9 @@ const SESSION_ENDED: &str = "The session ended";
 #[derive(Default)]
 pub struct DownloadStore {
     downloads: Vec<Download>,
+    /// Where each finished file ended up, by whose it is and its path there.
+    /// Not by token: a peer may offer one file after another under the same.
+    saved: HashMap<(String, String), PathBuf>,
 }
 
 /// What names a download's partial: two downloads that agree on all of it
@@ -41,7 +47,7 @@ impl DownloadStore {
             })
             .collect();
         self.downloads.push(download);
-        self.forget_partials(&replaced);
+        self.forget_what_is_on_disk(&replaced);
         self.prune_finished(MAX_FINISHED_DOWNLOADS);
     }
 
@@ -63,7 +69,17 @@ impl DownloadStore {
                 evict
             })
             .collect();
-        self.forget_partials(&evicted);
+        self.forget_what_is_on_disk(&evicted);
+    }
+
+    fn forget_what_is_on_disk(&mut self, forgotten: &[Download]) {
+        for download in forgotten {
+            self.saved.remove(&(
+                download.username.clone(),
+                download.filename.clone(),
+            ));
+        }
+        self.forget_partials(forgotten);
     }
 
     /// Delete the partials of failed downloads that have just left the list.
@@ -317,6 +333,34 @@ impl DownloadStore {
         let cancelled = download.clone();
         self.prune_finished(MAX_FINISHED_DOWNLOADS);
         Some(cancelled)
+    }
+
+    /// Record a download as completed, and where its file is. False, with
+    /// nothing changed, when it had already ended.
+    pub fn finished(
+        &mut self,
+        username: &str,
+        token: u32,
+        file: PathBuf,
+    ) -> bool {
+        let Some(download) = self.get(username, token) else {
+            return false;
+        };
+        let whose = (download.username.clone(), download.filename.clone());
+        let done =
+            self.update_status(username, token, DownloadStatus::Completed);
+        if done {
+            self.saved.insert(whose, file);
+        }
+        done
+    }
+
+    /// Where a completed download's file is.
+    #[must_use]
+    pub fn saved_path(&self, username: &str, filename: &str) -> Option<&Path> {
+        self.saved
+            .get(&(username.to_string(), filename.to_string()))
+            .map(PathBuf::as_path)
     }
 
     /// End every download still going, as the session it belonged to has.
@@ -948,7 +992,7 @@ mod tests {
         download.download_directory = dir.display().to_string();
         let partial = part_path_of(&download).expect("a part path");
         std::fs::write(&partial, b"half").unwrap();
-        (download, std::path::PathBuf::from(partial))
+        (download, partial)
     }
 
     fn finish(store: &mut DownloadStore, downloads: usize) {
@@ -975,6 +1019,29 @@ mod tests {
         assert!(!forgotten.exists(), "and its partial goes with it");
         assert!(kept.exists(), "a failed download still listed can resume");
         clean_up(&kept);
+    }
+
+    #[test]
+    fn where_a_file_went_is_kept_apart_from_the_next_under_its_token() {
+        let mut store = DownloadStore::new();
+        for name in ["one.mp3", "two.mp3"] {
+            let mut download = make_download(1, DownloadStatus::Queued);
+            download.filename = name.to_string();
+            store.add(download);
+            assert!(store.finished("peer", 1, name.into()));
+            assert!(
+                !store.finished("peer", 1, "again.mp3".into()),
+                "it has already ended"
+            );
+        }
+        for name in ["one.mp3", "two.mp3"] {
+            assert_eq!(
+                store.saved_path("peer", name),
+                Some(std::path::Path::new(name))
+            );
+        }
+        finish(&mut store, MAX_FINISHED_DOWNLOADS);
+        assert!(store.saved_path("peer", "one.mp3").is_none(), "forgotten");
     }
 
     #[test]

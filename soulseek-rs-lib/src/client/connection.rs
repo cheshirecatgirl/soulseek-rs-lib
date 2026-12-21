@@ -394,7 +394,8 @@ impl Client {
                     Ok((download, filename)) => {
                         trace!(
                             "[client] downloaded {} bytes {:?} ",
-                            filename, download.size
+                            filename.display(),
+                            download.size
                         );
                     }
                     Err(e) => {

@@ -1,7 +1,4 @@
-use super::{
-    DownloadError, DownloadPeer, PartFile, extract_filename_from_path,
-    part_path_of,
-};
+use super::{DownloadError, DownloadPeer, PartFile, part_path_of};
 use crate::client::ClientContext;
 use crate::types::{Download, DownloadMetadata, DownloadStatus};
 use std::sync::{Arc, RwLock, mpsc};
@@ -15,7 +12,7 @@ fn scratch_dir(name: &str) -> std::path::PathBuf {
 }
 
 fn part_of(download: &Download) -> std::path::PathBuf {
-    part_path_of(download).expect("a part path").into()
+    part_path_of(download).expect("a part path")
 }
 
 fn download_into(dir: &std::path::Path, size: u64) -> Download {
@@ -44,7 +41,7 @@ fn nested_download_directory_creates_parents_and_resumes_part_file() {
     let mut resumed = PartFile::open(&download).unwrap();
     assert_eq!(resumed.written, 4);
     resumed.write(b"1234").unwrap();
-    let final_path = resumed.finish().unwrap();
+    let final_path = resumed.finish(false).unwrap();
     assert_eq!(std::fs::read(&final_path).unwrap(), b"data1234");
     assert!(!part_of(&download).exists());
     let _ = std::fs::remove_dir_all(dir.ancestors().nth(2).unwrap());
@@ -289,7 +286,7 @@ fn a_directory_that_does_not_exist_yet_is_created_not_dodged() {
 
     let mut part = PartFile::open(&download_into(&dir, 4)).unwrap();
     part.write(b"data").unwrap();
-    let final_path = part.finish().unwrap();
+    let final_path = part.finish(false).unwrap();
 
     assert_eq!(
         std::path::Path::new(&final_path).parent(),
@@ -311,7 +308,7 @@ fn a_partial_file_sets_the_resume_offset() {
     assert_eq!(part.written, 4, "resume from what is already on disk");
 
     part.write(b"456789").unwrap();
-    let final_path = part.finish().unwrap();
+    let final_path = part.finish(false).unwrap();
 
     assert_eq!(std::fs::read(&final_path).unwrap(), b"0123456789");
     assert!(!path.exists(), "the .part is renamed, not left behind");
@@ -343,7 +340,10 @@ fn a_partial_file_resumes_only_for_the_same_transfer() {
             "a different transfer must not inherit the original prefix"
         );
         part.write(content).unwrap();
-        assert_eq!(std::fs::read(part.finish().unwrap()).unwrap(), content);
+        assert_eq!(
+            std::fs::read(part.finish(false).unwrap()).unwrap(),
+            content
+        );
     }
 
     original.token = 2;
@@ -351,7 +351,7 @@ fn a_partial_file_resumes_only_for_the_same_transfer() {
     assert_eq!(resumed.written, 4);
     resumed.write(b"1234").unwrap();
     assert_eq!(
-        std::fs::read(resumed.finish().unwrap()).unwrap(),
+        std::fs::read(resumed.finish(false).unwrap()).unwrap(),
         b"AAAA1234"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -365,7 +365,10 @@ fn a_legacy_partial_does_not_supply_bytes_to_a_new_transfer() {
     let mut part = PartFile::open(&download_into(&dir, 8)).unwrap();
     assert_eq!(part.written, 0);
     part.write(b"BBBBBBBB").unwrap();
-    assert_eq!(std::fs::read(part.finish().unwrap()).unwrap(), b"BBBBBBBB");
+    assert_eq!(
+        std::fs::read(part.finish(false).unwrap()).unwrap(),
+        b"BBBBBBBB"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -381,7 +384,7 @@ fn an_exact_size_partial_restarts_from_zero() {
     assert!(!part.is_complete());
 
     part.write(b"abcdefghij").unwrap();
-    let final_path = part.finish().unwrap();
+    let final_path = part.finish(false).unwrap();
     assert_eq!(std::fs::read(final_path).unwrap(), b"abcdefghij");
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(dir);
@@ -434,7 +437,7 @@ fn an_oversized_partial_file_restarts_from_zero() {
     assert_eq!(part.written, 0);
 
     part.write(&(0..10).collect::<Vec<u8>>()).unwrap();
-    let final_path = part.finish().unwrap();
+    let final_path = part.finish(false).unwrap();
     assert_eq!(
         std::fs::read(final_path).unwrap(),
         (0..10).collect::<Vec<u8>>()
@@ -449,7 +452,7 @@ fn a_truncated_transfer_fails_and_keeps_the_partial_file() {
     part.write(b"01234").unwrap();
 
     assert!(matches!(
-        part.finish(),
+        part.finish(false),
         Err(DownloadError::IncompleteDownload {
             received: 5,
             expected: 10
@@ -472,7 +475,7 @@ fn overshoot_past_the_expected_size_is_dropped() {
 
     assert!(part.is_complete());
     assert_eq!(
-        std::fs::read(part.finish().unwrap()).unwrap(),
+        std::fs::read(part.finish(false).unwrap()).unwrap(),
         (0..10).collect::<Vec<u8>>()
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -509,19 +512,16 @@ fn test_establish_connection_invalid_address() {
 }
 
 #[test]
-fn test_extract_filename_from_path() {
-    assert_eq!(extract_filename_from_path("/path/to/file.mp3"), "file.mp3");
+fn a_name_is_the_last_part_of_either_kind_of_path() {
+    assert_eq!(super::safe_name("/path/to/file.mp3"), "file.mp3");
+    assert_eq!(super::safe_name("C:\\path\\to\\file.mp3"), "file.mp3");
     assert_eq!(
-        extract_filename_from_path("C:\\path\\to\\file.mp3"),
-        "file.mp3"
-    );
-    assert_eq!(
-        extract_filename_from_path(
+        super::safe_name(
             "@@bhfrv\\Soulseek Downloads\\complete\\Beatport Top Deep House (2021)\\michel test file.mp3"
         ),
         "michel test file.mp3"
     );
-    assert_eq!(extract_filename_from_path("file.mp3"), "file.mp3");
+    assert_eq!(super::safe_name("file.mp3"), "file.mp3");
 }
 
 #[test]
@@ -534,7 +534,7 @@ fn a_preview_stops_at_its_cap_and_counts_as_complete() {
     part.write(&[7u8; 64]).unwrap();
 
     assert!(part.is_complete(), "the cap is the whole of a preview");
-    let path = part.finish().unwrap();
+    let path = part.finish(false).unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().len(),
         16,
@@ -589,9 +589,25 @@ fn a_part_is_written_by_one_transfer_at_a_time() {
         std::thread::spawn(move || PartFile::open(&download))
     };
     std::thread::sleep(std::time::Duration::from_millis(200));
-    second.finish().unwrap();
+    second.finish(false).unwrap();
     let third = waiting.join().unwrap().unwrap();
     assert_eq!(third.written, 0);
     assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"01234567");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_finished_file_replaces_only_itself() {
+    let dir = scratch_dir("settled");
+    let fetch = |content: &[u8]| {
+        let mut part = PartFile::open(&download_into(&dir, 4)).unwrap();
+        part.write(content).unwrap();
+        let here = part.is_here();
+        part.finish(here).unwrap()
+    };
+    assert_eq!(fetch(b"mine"), dir.join("file.bin"));
+    assert_eq!(fetch(b"mine"), dir.join("file.bin"), "the same file again");
+    assert_eq!(fetch(b"else"), dir.join("file (1).bin"), "another's copy");
+    assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"mine");
     let _ = std::fs::remove_dir_all(&dir);
 }
