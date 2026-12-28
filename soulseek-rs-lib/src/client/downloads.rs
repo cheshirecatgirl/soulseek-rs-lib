@@ -165,7 +165,11 @@ impl Client {
     ) -> Result<(Download, Receiver<DownloadStatus>)> {
         info!("[client] Downloading {} from {}", filename, username);
 
-        let token = next_download_token();
+        let token = self
+            .context
+            .read_safe()?
+            .downloads
+            .free_token(&username, next_download_token);
 
         let (download_sender, download_receiver): (
             Sender<DownloadStatus>,

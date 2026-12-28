@@ -194,6 +194,22 @@ impl DownloadStore {
             .min_by_key(|d| d.is_finished())
     }
 
+    /// The next token from `fresh` that no unfinished download from
+    /// `username` answers to. One already offered goes by the peer's number,
+    /// which may be any, the next of ours among them.
+    pub fn free_token(
+        &self,
+        username: &str,
+        mut fresh: impl FnMut() -> u32,
+    ) -> u32 {
+        loop {
+            let token = fresh();
+            if self.get(username, token).is_none_or(Download::is_finished) {
+                return token;
+            }
+        }
+    }
+
     /// Give the download of `filename` the token its peer offered it under.
     ///
     /// The peer's number may already be on another of its queued downloads,
@@ -216,10 +232,7 @@ impl DownloadStore {
                 && download.filename != filename
                 && matches!(download.status, DownloadStatus::Queued)
         }) {
-            let mut replacement = fresh();
-            while self.downloads.iter().any(|d| holds(d, replacement)) {
-                replacement = fresh();
-            }
+            let replacement = self.free_token(username, &mut fresh);
             self.downloads[index].token = replacement;
         }
         if let Some(download) = self.get_by_file_mut(username, filename) {
@@ -1019,6 +1032,22 @@ mod tests {
         assert!(!forgotten.exists(), "and its partial goes with it");
         assert!(kept.exists(), "a failed download still listed can resume");
         clean_up(&kept);
+    }
+
+    #[test]
+    fn a_new_download_is_not_given_a_number_the_peer_is_using() {
+        let mut store = DownloadStore::new();
+        store.add(make_download(1, DownloadStatus::Queued));
+        let name = store.get("peer", 1).unwrap().filename.clone();
+        store.rekey("peer", &name, 5, 100, || unreachable!());
+        store.claim_for_peer(5, "peer").expect("under way");
+
+        let mut next = 5..;
+        let mut fresh = || next.next().unwrap();
+        assert_eq!(store.free_token("peer", &mut fresh), 6);
+        assert_eq!(store.free_token("other", &mut fresh), 7);
+        store.update_status("peer", 5, DownloadStatus::Completed);
+        assert_eq!(store.free_token("peer", || 5), 5, "free once finished");
     }
 
     #[test]
