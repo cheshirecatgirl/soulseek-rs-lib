@@ -138,24 +138,7 @@ impl ClientContext {
             return false;
         }
         // The new request is this peer's row for the file from here on; a
-        // finished one left beside it would list the same upload twice. How
-        // that one ended goes to the events, for a caller that samples the
-        // list and has not seen it yet.
-        let finished = self.active_uploads.values().filter(|upload| {
-            upload.username == downloader
-                && upload.filename == filename
-                && upload.status.is_terminal()
-        });
-        self.upload_events.extend(finished.map(|upload| UploadInfo {
-            username: upload.username.clone(),
-            filename: upload.filename.clone(),
-            size: upload.size,
-            bytes_sent:
-                upload.bytes_sent.load(std::sync::atomic::Ordering::Relaxed),
-            speed_bytes_per_sec: 0.0,
-            status: upload.status.clone(),
-        }));
-        self.cap_upload_events();
+        // finished one left beside it would list the same upload twice.
         self.remove_upload(downloader, filename);
         self.upload_seq += 1;
         self.upload_queue.push(QueuedUpload {
@@ -243,6 +226,15 @@ impl ClientContext {
         (self.peer_registry.clone(), offers)
     }
 
+    /// Record a change in an upload's state for whoever reads
+    /// [`Self::take_upload_events`]. A transfer can start and finish between
+    /// two looks at [`super::Client::uploads`], and one that is only ever
+    /// sampled is never seen running, or done.
+    pub fn record_upload(&mut self, info: UploadInfo) {
+        self.upload_events.push(info);
+        self.cap_upload_events();
+    }
+
     /// A caller that never drains must not grow the events without bound.
     fn cap_upload_events(&mut self) {
         if self.upload_events.len() > MAX_UPLOAD_EVENTS {
@@ -251,7 +243,8 @@ impl ClientContext {
         }
     }
 
-    /// Take the queued-upload states recorded since the last call.
+    /// Take the upload states recorded since the last call: who is waiting,
+    /// and every upload that started, finished, failed or was cancelled.
     pub fn take_upload_events(&mut self) -> Vec<UploadInfo> {
         std::mem::take(&mut self.upload_events)
     }
@@ -351,7 +344,7 @@ impl ClientContext {
         let withdrawn = size.is_some();
         if let Some(size) = size {
             found = true;
-            self.upload_events.push(UploadInfo {
+            self.record_upload(UploadInfo {
                 username: downloader.to_string(),
                 filename: filename.to_string(),
                 size,
@@ -359,7 +352,6 @@ impl ClientContext {
                 speed_bytes_per_sec: 0.0,
                 status: UploadStatus::Cancelled,
             });
-            self.cap_upload_events();
         }
         (withdrawn, found)
     }
@@ -482,7 +474,7 @@ impl ClientContext {
         let Some(job) = self.retire_offer(token) else {
             return false;
         };
-        self.upload_events.push(UploadInfo {
+        self.record_upload(UploadInfo {
             username: job.downloader,
             filename: job.virtual_path,
             size: job.size,
@@ -490,7 +482,6 @@ impl ClientContext {
             speed_bytes_per_sec: 0.0,
             status,
         });
-        self.cap_upload_events();
         true
     }
 
@@ -982,14 +973,27 @@ mod context_tests {
             "one row per peer and file, the current one"
         );
         assert_eq!(ctx.queued_uploads().len(), 1);
-        assert!(
-            ctx.take_upload_events().iter().any(|event| {
-                event.username == "amy"
-                    && event.filename == "a.mp3"
-                    && event.status == UploadStatus::Failed("gone".to_string())
-            }),
-            "how it ended still reaches a caller that had not sampled it"
+    }
+
+    #[test]
+    fn an_upload_that_ended_is_reported_once_however_soon_it_is_asked_again() {
+        let (mut ctx, _) = context(1);
+        ctx.track_active_upload(
+            1,
+            active("amy", "a.mp3", UploadStatus::InProgress),
         );
+        let context = std::sync::Arc::new(std::sync::RwLock::new(ctx));
+
+        crate::client::Client::fail_upload(&context, 1, "gone");
+        let mut ctx = context.write().unwrap();
+        ask(&mut ctx, "amy", "a.mp3");
+
+        let ended: Vec<UploadStatus> = ctx
+            .take_upload_events()
+            .into_iter()
+            .map(|event| event.status)
+            .collect();
+        assert_eq!(ended, [UploadStatus::Failed("gone".to_string())]);
     }
 
     #[test]

@@ -46,9 +46,10 @@ impl Client {
             .and_then(|ctx| ctx.own_privileges)
     }
 
-    /// Queued-upload states recorded since the last call, for a caller that
-    /// samples [`Client::uploads`] and would otherwise miss a peer that queued
-    /// and was served between two samples.
+    /// Upload states recorded since the last call: who is waiting, and every
+    /// upload that started, finished, failed or was cancelled. For a caller
+    /// that samples [`Client::uploads`] and would otherwise miss one that came
+    /// and went between two samples.
     #[must_use]
     pub fn take_upload_events(&self) -> Vec<crate::types::UploadInfo> {
         self.context
@@ -311,18 +312,17 @@ impl Client {
         };
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
-        ctx.track_active_upload(
-            token,
-            ActiveUpload {
-                username: job.downloader.clone(),
-                filename: job.virtual_path.clone(),
-                size: job.size,
-                bytes_sent: bytes_sent.clone(),
-                cancel: cancel.clone(),
-                status: UploadStatus::InProgress,
-                started: std::time::Instant::now(),
-            },
-        );
+        let upload = ActiveUpload {
+            username: job.downloader.clone(),
+            filename: job.virtual_path.clone(),
+            size: job.size,
+            bytes_sent: bytes_sent.clone(),
+            cancel: cancel.clone(),
+            status: UploadStatus::InProgress,
+            started: std::time::Instant::now(),
+        };
+        ctx.record_upload(upload.info());
+        ctx.track_active_upload(token, upload);
         let limit = ctx.upload_speed_limit.clone();
         drop(ctx);
         let own = own_username.to_string();
@@ -465,6 +465,8 @@ impl Client {
         {
             error!("[client] upload {token} to {}: {reason}", upload.username);
             upload.status = UploadStatus::Failed(reason.to_string());
+            let failed = upload.info();
+            ctx.record_upload(failed);
         }
         Self::pump_upload_queue(client_context);
     }
@@ -499,6 +501,7 @@ impl Client {
                     Some((upload.username.clone(), upload.filename.clone()));
             }
             upload.status = status;
+            let finished = upload.info();
             if let Some(bytes) = streamed
                 && secs > 0.0
             {
@@ -506,6 +509,7 @@ impl Client {
                 ctx.last_upload_speed = speed;
                 report = ctx.server_sender.clone().map(|s| (s, speed));
             }
+            ctx.record_upload(finished);
         }
         // The server folds each finished upload's rate into the average
         // speed it shows other users for us.
