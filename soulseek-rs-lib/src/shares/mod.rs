@@ -74,11 +74,21 @@ impl Shares {
 
     /// [`Shares::scan_many`], with each root saying whether it is shared with
     /// friends only.
+    ///
+    /// A root may lie inside another. What is in it is offered with it alone,
+    /// so that nothing is offered twice, and so that what is kept for friends
+    /// is not open to everyone through the folder around it.
     #[must_use]
     pub fn scan_marked(roots: &[(PathBuf, bool)]) -> Self {
         let mut files = Vec::new();
         let mut folder_count = 0;
         let mut name_uses: HashMap<String, u32> = HashMap::new();
+        // Where each really is: a root may be named through a link, or in
+        // another case where the system does not tell cases apart.
+        let places: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|(root, _)| root.canonicalize().ok())
+            .collect();
 
         for (root, friends_only) in roots {
             if std::fs::read_dir(root).is_err() {
@@ -97,7 +107,8 @@ impl Shares {
                 format!("{base} ({uses})")
             };
             let first = files.len();
-            scan_root(root, &name, &mut files, &mut folder_count);
+            let apart = roots_inside(root, &places);
+            scan_root(root, &apart, &name, &mut files, &mut folder_count);
             for file in &mut files[first..] {
                 file.friends_only = *friends_only;
             }
@@ -259,10 +270,26 @@ pub fn root_display_name(root: &Path) -> String {
     )
 }
 
+/// The roots inside this one, as walking it comes to them. `places` is where
+/// every root really is.
+fn roots_inside(root: &Path, places: &[PathBuf]) -> Vec<PathBuf> {
+    let Ok(here) = root.canonicalize() else {
+        return Vec::new();
+    };
+    places
+        .iter()
+        .filter_map(|place| place.strip_prefix(&here).ok())
+        .filter(|inside| !inside.as_os_str().is_empty())
+        .map(|inside| root.join(inside))
+        .collect()
+}
+
 /// Recursively walk `root`, appending its files (under the virtual root name
-/// `root_name`) to `files` and counting folders that contain files.
+/// `root_name`) to `files` and counting folders that contain files. The
+/// folders in `apart` are roots of their own, and left to themselves.
 fn scan_root(
     root: &Path,
+    apart: &[PathBuf],
     root_name: &str,
     files: &mut Vec<SharedFile>,
     folder_count: &mut usize,
@@ -284,7 +311,9 @@ fn scan_root(
             }
             let path = entry.path();
             if meta.is_dir() {
-                stack.push(path);
+                if !apart.contains(&path) {
+                    stack.push(path);
+                }
             } else if meta.is_file() {
                 // The download directory is usually shared too; an in-progress
                 // `.part` file is not something to offer other peers.
@@ -488,6 +517,55 @@ mod tests {
         assert_eq!(shares.open_counts(), (2, 3));
         let _ = std::fs::remove_dir_all(open);
         let _ = std::fs::remove_dir_all(mine);
+    }
+
+    #[test]
+    fn a_root_inside_another_is_offered_once_and_as_it_was_shared() {
+        let open = temp_tree();
+        let ways_to_name_it = [
+            open.join("album"),
+            open.join(".").join("album"),
+            open.join("album").join("..").join("album"),
+        ];
+        for kept in ways_to_name_it {
+            for roots in [
+                [(open.clone(), false), (kept.clone(), true)],
+                [(kept, true), (open.clone(), false)],
+            ] {
+                let shares = Shares::scan_marked(&roots);
+                assert_eq!(shares.file_count(), 3, "each file once");
+                assert_eq!(shares.search_for("song one", true).len(), 1);
+                assert!(
+                    shares.search_for("song one", false).is_empty(),
+                    "the open folder around it gives nothing away"
+                );
+                assert!(
+                    shares
+                        .directories_for(false)
+                        .iter()
+                        .all(|dir| !dir.name.contains("album"))
+                );
+                assert_eq!(shares.open_counts(), (1, 1));
+                // What is around it is as open as it was.
+                assert_eq!(shares.search_for("top", false).len(), 1);
+            }
+        }
+        let _ = std::fs::remove_dir_all(open);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_named_through_a_link_is_known_for_what_it_is() {
+        let open = temp_tree();
+        let link = open.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(open.join("album"), &link).unwrap();
+        let shares =
+            Shares::scan_marked(&[(open.clone(), false), (link.clone(), true)]);
+        assert!(shares.search_for("song one", false).is_empty());
+        assert_eq!(shares.search_for("song one", true).len(), 1);
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_dir_all(open);
     }
 
     #[test]
